@@ -138,7 +138,8 @@ body:has(#studio-voice-cb input:checked) .studio-voice-credit {
   min-height: calc(100dvh - 9rem - 30px) !important;
   height: calc(100dvh - 9rem - 30px) !important;
   max-height: calc(100dvh - 9rem - 30px) !important;
-  overflow: hidden !important;
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
 }
 #studio-session-panel > *:not(.studio-session-report-wrap) {
   flex: 0 0 auto !important;

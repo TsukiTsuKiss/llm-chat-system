@@ -611,6 +611,95 @@ def test_resume_infers_voice_only_when_not_saved(studio_root: Path, monkeypatch)
     assert "音声記録から ON と推定" not in result[2]
 
 
+@pytest.mark.parametrize("viewport", [{"width": 1500, "height": 800}, {"width": 900, "height": 600}])
+def test_session_timing_replay_can_be_scrolled_into_view(studio_root: Path, monkeypatch, viewport) -> None:
+    import socket
+
+    from playwright.sync_api import sync_playwright
+    import MultiRoleStudioWeb as web
+
+    session_id = "20261124_030249"
+    session_dir = studio_root / "sessions"
+    session_dir.mkdir()
+    (session_dir / f"{session_id}.jsonl").write_text(
+        json.dumps({"type": "session_meta", "organization": "solo", "talents": {}}) + "\n",
+        encoding="utf-8",
+    )
+    audio_dir = session_dir / "audio" / session_id
+    audio_dir.mkdir(parents=True)
+    events = [
+        {"kind": "synth", "t": 0, "end": 1, "engine": f"http://engine{i}:50021", "file": "01_a.wav"}
+        for i in range(5)
+    ]
+    events += [
+        {"kind": "utterance_text", "t": 0, "file": "01_a.wav", "talent_id": "a", "text": "発言 " * 600}
+    ]
+    (audio_dir / "timeline.jsonl").write_text(
+        "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events), encoding="utf-8"
+    )
+
+    class Monitor:
+        def start(self):
+            pass
+
+        def states(self):
+            return []
+
+    monkeypatch.setattr(web, "engine_monitor", lambda _urls: Monitor())
+    monkeypatch.setattr("studio.sessions_ui.missing_audio_files", lambda *_args: [])
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    demo = web.build_ui(studio_root, cli_org="solo")
+    try:
+        demo.launch(
+            server_name="127.0.0.1", server_port=port, prevent_thread_lock=True, quiet=True,
+            css=web.STUDIO_WEB_CSS, head=web.STUDIO_HEAD,
+        )
+        with sync_playwright() as playwright:
+            if not Path(playwright.chromium.executable_path).is_file():
+                pytest.skip("Playwright Chromium がインストールされていません")
+            browser = playwright.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport=viewport)
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.get_by_role("tab", name="📄 セッション").click()
+                page.get_by_role("button", name="タイミング再生", exact=True).click()
+                replay = page.frame_locator("#studio-session-timing iframe")
+                replay.locator("#script .line").first.wait_for()
+                panel = page.locator("#studio-session-panel")
+                frame = page.locator("#studio-session-timing iframe")
+                panel.evaluate("""el => {
+                    const frame = document.querySelector('#studio-session-timing iframe');
+                    el.scrollTop += frame.getBoundingClientRect().top - el.getBoundingClientRect().top - 40;
+                }""")
+                previous_scroll = panel.evaluate("(el) => el.scrollTop")
+                box = frame.bounding_box()
+                assert box is not None
+                page.mouse.move(box["x"] + 200, box["y"] + 150)
+                page.mouse.wheel(0, 2000)
+                page.wait_for_timeout(300)
+                assert panel.evaluate("(el) => el.scrollTop") > previous_scroll
+                assert frame.evaluate("""el => {
+                    const panel = document.querySelector('#studio-session-panel');
+                    return el.getBoundingClientRect().bottom <= panel.getBoundingClientRect().bottom + 1;
+                }""")
+                assert replay.locator("#legend").evaluate(
+                    "(el) => el.getBoundingClientRect().bottom <= window.innerHeight"
+                )
+                script = replay.locator("#script")
+                script_box = script.bounding_box()
+                assert script_box is not None
+                page.mouse.move(script_box["x"] + 20, script_box["y"] + 20)
+                page.mouse.wheel(0, 1000)
+                page.wait_for_timeout(200)
+                assert script.evaluate("(el) => el.scrollTop > 0")
+            finally:
+                browser.close()
+    finally:
+        demo.close()
+
+
 def test_resume_restores_workflow_and_toggles_in_browser(studio_root: Path, monkeypatch) -> None:
     import socket
     import time

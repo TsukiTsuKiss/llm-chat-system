@@ -288,6 +288,7 @@ def replay_iframe_html(root: Path, session_id: str, *, compact: bool = False) ->
     audio_dir = Path(root) / "sessions" / "audio" / session_id
     data = replay_data(root, session_id, base=gradio_file_base(audio_dir))
     data["embedded"] = compact
+    data["fit_height"] = not compact
     return _iframe(_render_page(data), 400 if compact else 640)
 
 

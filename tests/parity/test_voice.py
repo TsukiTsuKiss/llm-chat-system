@@ -651,6 +651,56 @@ def test_replay_iframe_reads_timeline_and_points_audio_at_gradio(tmp_path: Path)
     assert "&quot;events&quot;" in html and "01_a.wav" in html
 
 
+def test_session_replay_iframe_fits_chart_and_utterances(tmp_path: Path):
+    import pytest
+    from playwright.sync_api import sync_playwright
+
+    from studio.voice_timeline import replay_iframe_html
+
+    audio_dir = tmp_path / "sessions" / "audio" / "saved"
+    audio_dir.mkdir(parents=True)
+    events = [
+        {"kind": "synth", "t": 0, "end": 1, "engine": f"http://engine{i}:50021", "file": "01_a.wav"}
+        for i in range(18)
+    ]
+    events += [
+        {"kind": "utterance_text", "t": 1, "file": f"{i:02}_a.wav", "talent_id": "a", "text": "発言 " * 80}
+        for i in range(4)
+    ]
+    (audio_dir / "timeline.jsonl").write_text(
+        "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events), encoding="utf-8"
+    )
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium がインストールされていません")
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 900, "height": 800})
+            page.set_content(replay_iframe_html(tmp_path, "saved"))
+            replay = page.frame_locator("iframe")
+            replay.locator("#stage canvas").first.wait_for()
+            page.wait_for_timeout(200)
+            initial_height = page.locator("iframe").evaluate("(el) => el.clientHeight")
+            replay.locator("#seek").fill("1000")
+            replay.locator("#script .line").first.wait_for()
+            page.wait_for_function(
+                "(height) => document.querySelector('iframe').clientHeight > height", arg=initial_height
+            )
+            assert replay.locator("#legend").evaluate(
+                "(el) => el.getBoundingClientRect().bottom <= window.innerHeight"
+            )
+            assert replay.locator("#script").evaluate("(el) => el.clientHeight >= 200")
+            replay.locator("#seek").fill("0")
+            page.wait_for_function(
+                "(height) => document.querySelector('iframe').clientHeight <= height", arg=initial_height
+            )
+            page.set_content(replay_iframe_html(tmp_path, "saved", compact=True))
+            page.frame_locator("iframe").locator("#stage canvas").first.wait_for()
+            assert page.locator("iframe").evaluate("(el) => el.clientHeight") == 400
+        finally:
+            browser.close()
+
+
 def test_live_timing_update_shows_replay_of_resumed_session(tmp_path: Path):
     from studio.web_ui import WebSession, live_timing_update
 

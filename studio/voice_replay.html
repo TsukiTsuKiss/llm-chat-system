@@ -113,6 +113,12 @@ if (LIVE) {
   $("scale").value = "20";
 }
 if (DATA.embedded) document.body.classList.add("embedded");
+if (DATA.fit_height && window.frameElement) {
+  const frame = window.frameElement;
+  new ResizeObserver(() => {
+    frame.style.height = Math.max(640, Math.ceil(document.body.getBoundingClientRect().height)) + "px";
+  }).observe(document.body);
+}
 $("meta").textContent = [DATA.title, DATA.session_id].filter(Boolean).join("  ");
 
 const talentOf = (file) => file.replace(/^(?:u)?\d+_/, "").replace(/\.wav$/, "");
