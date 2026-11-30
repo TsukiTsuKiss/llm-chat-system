@@ -179,6 +179,30 @@ python MultiRoleStudioCLI.py --org solo --reserve-lines 0
 
 初版は会話と読み上げ状況の表示に限定しています。Web の設定編集やセッション再開、従来 CLI のバッチ処理は追加していません。
 
+##### Raspberry Pi などでのインストール
+
+`requirements.txt` には Web・テスト・複数プロバイダーの依存も含まれます。メモリーの少ない環境で、ターミナル版と Groq だけを試す場合は、既存の環境とは別の仮想環境で次を実行できます。
+
+```bash
+python3 -m venv ~/multirole-cli-venv
+source ~/multirole-cli-venv/bin/activate
+python -m pip install --no-cache-dir --only-binary=:all: \
+  "langchain-core>=0.3.75,<1.0" "jsonschema>=4.23" "langchain-groq>=0.3.8,<0.4"
+python -m pip check
+```
+
+`--only-binary=:all:` はソースからのビルドを避ける指定です。Python・OS・CPU に対応する配布物がない場合はインストールに失敗します。別のプロバイダーを使う場合は、そのプロバイダー用パッケージも必要です。
+Pi Zero 2 W の Python 3.11 では Groq を使った solo の回答を確認した例がありますが、すべての構成の動作を保証するものではありません。
+
+`pip check` で `No broken requirements found.` と出れば、インストール済みパッケージの依存関係に矛盾はありません。例えば、古い `langchain 0.3.10` と `langsmith` のバージョン不一致が出た場合は、このリポジトリ指定のバージョンに更新し、再確認します。
+
+```bash
+python -m pip install --no-cache-dir --only-binary=:all: "langchain==0.3.27"
+python -m pip check
+```
+
+別のエラーが出る場合は、その内容を確認してください。`pip check` の成功だけでは、インストール中のすべてのエラーや実行時の動作は確認できません。
+
 **クイズ（Web UI）サンプル入力** — 組織 `nokuru`、ワークフロー `quiz`（詳細は design.md §6.7）:
 
 | 段階 | 例 |
