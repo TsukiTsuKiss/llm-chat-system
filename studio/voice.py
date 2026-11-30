@@ -678,12 +678,22 @@ def load_wav_array(path: Path):
         return reader.getframerate(), data
 
 
+@dataclass(frozen=True)
+class VoiceProgress:
+    kind: str
+    talent_id: str
+    name: str
+    text: str = ""
+    engine: str = ""
+
+
 class VoiceReader:
     """step_done イベントを順に音声化し、wav を保存する。play=True でサーバー側スピーカーも鳴らす。
 
     base_url に複数の ENGINE を渡すと、文を空いている ENGINE に振り分けて並列に合成する。
     次の発言の文は、前の発言の合成完了を待たずに空いた ENGINE へ投入する（結果は発言・文の順に回収）。
     standby は開始時に接続できなかった ENGINE。monitor が応答を検出したら合成に加わる。
+    on_progress はワーカースレッドから呼ぶ。通知先はキュー送信など短い処理に限る。
     """
 
     def __init__(
@@ -698,6 +708,7 @@ class VoiceReader:
         monitor: EngineMonitor | None = None,
         standby: Sequence[str] = (),
         roles: dict[str, dict[str, Any]] | None = None,
+        on_progress: Callable[[VoiceProgress], None] | None = None,
     ) -> None:
         self._root = root
         self._engine_names = engine_names_by_url(root)
@@ -717,6 +728,8 @@ class VoiceReader:
         if play and not self._play:
             print("[voice] 再生コマンド (pw-play/paplay/aplay/ffplay) が見つからないため wav を保存のみします", file=sys.stderr)
         self._on_utterance = on_utterance
+        self.on_progress = on_progress
+        self._names: dict[str, str] = {}
         self._out_dir: Path | None = None
         self._count = 0
         self._failed = False
@@ -727,9 +740,9 @@ class VoiceReader:
         self._actions: dict[str, str] = {}
         self._slots: dict[str, str] = {}
         self._queue: queue.Queue[tuple[Path, str, dict[str, Any]] | None] = queue.Queue()
-        self._pending: queue.Queue[tuple[Path, list[Future[bytes | None]], list[int]] | None] = queue.Queue()
+        self._pending: queue.Queue[tuple[Path, list[Future[bytes | None]], list[str]] | None] = queue.Queue()
         self._tasks: queue.Queue[tuple[str, dict[str, Any], Future[bytes | None], str] | None] = queue.Queue()
-        self._playback: queue.Queue[bytes | None] = queue.Queue()
+        self._playback: queue.Queue[tuple[bytes, str, str] | None] = queue.Queue()
         self._engine_workers = [
             threading.Thread(target=self._engine_loop, daemon=True) for _ in range(len(urls) + len(self._removed))
         ]
@@ -752,6 +765,7 @@ class VoiceReader:
             self.begin_session(event.payload["session_id"])
             return
         if event.type == "step_start":
+            self._names[event.payload["talent_id"]] = event.payload.get("display_name") or event.payload["talent_id"]
             self._actions[event.payload["talent_id"]] = event.payload.get("action") or ""
             self._slots[event.payload["talent_id"]] = event.payload.get("slot") or ""
             self.timeline.add(
@@ -761,6 +775,7 @@ class VoiceReader:
         if event.type != "step_done" or self._out_dir is None:
             return
         talent_id = event.payload["talent_id"]
+        self._names[talent_id] = event.payload.get("display_name") or talent_id
         self.timeline.add(
             "step_done", talent_id=talent_id, name=event.payload.get("display_name"), elapsed=event.payload.get("elapsed")
         )
@@ -802,31 +817,30 @@ class VoiceReader:
                 continue
             path, text, entry = job
             futures: list[Future[bytes | None]] = []
-            lengths: list[int] = []
-            for chunk in split_for_speech(text):
+            chunks = split_for_speech(text)
+            for chunk in chunks:
                 future: Future[bytes | None] = Future()
                 self._tasks.put((chunk, entry, future, path.name))
                 futures.append(future)
-                lengths.append(len(chunk))
-            self._pending.put((path, futures, lengths))
+            self._pending.put((path, futures, chunks))
         self._pending.put(None)
 
     def _collect_loop(self) -> None:
         while (job := self._pending.get()) is not None:
-            path, futures, lengths = job
+            path, futures, chunks = job
             wavs: list[bytes] = []
             # 区切りごとの [文字数, 秒数]。再生側が、読んでいる位置を推定するのに使う
             parts: list[list[float]] = []
-            for future, length in zip(futures, lengths):
+            for future, chunk in zip(futures, chunks):
                 wav = future.result()
                 if self._failed:
                     break
                 if wav is None:
                     continue
                 wavs.append(wav)
-                parts.append([length, _bytes_duration(wav)])
+                parts.append([len(chunk), _bytes_duration(wav)])
                 if self._play:
-                    self._playback.put(wav)
+                    self._playback.put((wav, path.name, chunk))
             if wavs:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(join_wavs(wavs))
@@ -857,8 +871,12 @@ class VoiceReader:
             self._set_busy(url, True)
             began = self.timeline.now()
             self.timeline.add("synth_start", t=began, engine=url, file=file, chars=len(chunk), **self._engine_extra(url))
+            self._notify_progress("synth_start", file, text=chunk, engine=url)
             try:
-                wav = synthesize(chunk, entry, url)
+                try:
+                    wav = synthesize(chunk, entry, url)
+                finally:
+                    self._notify_progress("synth_stop", file, engine=url)
             except urllib.error.HTTPError as exc:
                 self._log_synth(began, url, file, len(chunk), failed=True)
                 self._set_busy(url, False)
@@ -912,9 +930,19 @@ class VoiceReader:
                 self._idle_engines.put(url)
 
     def _playback_loop(self) -> None:
-        while (wav := self._playback.get()) is not None:
+        while (job := self._playback.get()) is not None:
+            wav, file, text = job
             if self._play:
-                self._play_one(wav)
+                self._notify_progress("play_start", file, text=text)
+                try:
+                    self._play_one(wav)
+                finally:
+                    self._notify_progress("play_stop", file)
+
+    def _notify_progress(self, kind: str, file: str, *, text: str = "", engine: str = "") -> None:
+        if self.on_progress is not None:
+            talent_id = file.removesuffix(".wav").partition("_")[2]
+            self.on_progress(VoiceProgress(kind, talent_id, self._names.get(talent_id, talent_id), text, engine))
 
     def _play_one(self, wav: bytes) -> None:
         # 再生に失敗しても、スレッドを止めない（止まると以降の発言が読まれない）。デバイスが一瞬使えない場合に備え、1 回だけやり直す

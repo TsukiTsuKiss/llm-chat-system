@@ -67,6 +67,37 @@ def test_voice_reader_when_action_reads_only_matching_step(tmp_path: Path, monke
     assert (tmp_path / "sessions" / "audio" / "s4" / "01_midori.wav").exists()
 
 
+def test_voice_progress_reports_chunk_only_when_playback_starts(tmp_path: Path, monkeypatch):
+    import threading
+
+    progress = []
+    playing = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(voice, "_find_player", lambda: ["fake-player"])
+    monkeypatch.setattr(voice, "split_for_speech", lambda _text: ["first。", "second。"])
+    monkeypatch.setattr(voice, "synthesize", lambda *_args: _wav(b"\x01\x00"))
+
+    def play(_self, _wav):
+        playing.set()
+        assert release.wait(timeout=5)
+
+    monkeypatch.setattr(VoiceReader, "_play_one", play)
+    reader = VoiceReader(tmp_path, {"a_bot": {"speaker": 1}}, on_progress=progress.append)
+    try:
+        reader.handle(EngineEvent("session_start", {"session_id": "progress"}))
+        reader.handle(EngineEvent("step_done", {"talent_id": "a_bot", "display_name": "話す人", "text": "test"}))
+        assert playing.wait(timeout=5)
+        starts = [event for event in progress if event.kind == "play_start"]
+        assert [(event.talent_id, event.name, event.text) for event in starts] == [("a_bot", "話す人", "first。")]
+    finally:
+        release.set()
+        reader.close()
+    assert [event.text for event in progress if event.kind == "play_start"] == ["first。", "second。"]
+    assert len([event for event in progress if event.kind == "play_stop"]) == 2
+    assert len([event for event in progress if event.kind == "synth_start"]) == 2
+    assert len([event for event in progress if event.kind == "synth_stop"]) == 2
+
+
 def test_split_for_speech_groups_sentences_by_limit():
     text = "あああ。いいい。ううう。\nえええ"
     assert split_for_speech(text, limit=8) == ["あああ。いいい。", "ううう。", "えええ"]
@@ -89,6 +120,8 @@ def test_join_wavs_concatenates_frames():
 
 
 def test_voice_reader_skips_chunk_on_http_error(tmp_path: Path, monkeypatch, capsys):
+    progress = []
+
     def flaky(text, entry, base_url=voice.DEFAULT_BASE_URL):
         if text == "bad。":
             raise urllib.error.HTTPError("u", 500, "Internal Server Error", {}, None)  # type: ignore[arg-type]
@@ -96,12 +129,13 @@ def test_voice_reader_skips_chunk_on_http_error(tmp_path: Path, monkeypatch, cap
 
     monkeypatch.setattr(voice, "synthesize", flaky)
     monkeypatch.setattr(voice, "split_for_speech", lambda text: ["ok。", "bad。", "ok2。"])
-    reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=False)
+    reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=False, on_progress=progress.append)
     reader.handle(EngineEvent("session_start", {"session_id": "s3"}))
     reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": "x"}))
     reader.close()
 
     assert "一部を飛ばします" in capsys.readouterr().err
+    assert [event.kind for event in progress] == ["synth_start", "synth_stop"] * 3
     with wave.open(str(tmp_path / "sessions" / "audio" / "s3" / "01_a.wav")) as r:
         assert r.getnframes() == 2
 

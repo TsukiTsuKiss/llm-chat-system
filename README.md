@@ -153,6 +153,32 @@ python MultiRoleStudioWeb.py --org broadcast_studio --no-browser --host 0.0.0.0 
 # RAG（Phase 6）: studio_config で user_context.rag.enabled → Web「コンテキスト RAG」で index 再構築
 ```
 
+#### MultiRoleStudioCLI（ターミナル版 v0.1.0）
+
+従来の `MultiRoleStudio.py` はそのまま残し、画面分割する対話版を別入口として用意しています。
+会話・読み上げ中の文・回答待ち／音声合成／再生の状態・入力欄を表示し、端末のリサイズに追従します。
+Python 標準の `curses` を使い、追加の TUI パッケージは不要です（Linux 向け）。
+
+```bash
+python MultiRoleStudioCLI.py --org solo
+python MultiRoleStudioCLI.py --org nokuru --workflow meeting
+# 音声合成は別 PC の VOICEVOX を利用できる
+python MultiRoleStudioCLI.py --org solo --voicevox-url http://192.168.1.20:50021
+# 日本語入力メソッドの状態行を使わない端末では最下行も利用
+python MultiRoleStudioCLI.py --org solo --reserve-lines 0
+```
+
+- Enter で送信、`/quit` または Ctrl-Q で終了。処理中の終了は実行中の応答・音声再生が終わるまで待ちます。
+- PgUp / PgDn または上下矢印で会話をスクロール。End で最新への追従を再開、Home で履歴の先頭へ。
+- 左右矢印・Backspace・Delete で入力を編集。Ctrl-A / Ctrl-E で入力の先頭／末尾、Ctrl-U でカーソル前を削除。
+- 読み上げを指定しなければ音声処理を起動せず、読み上げ欄も出しません。会話は最大約10万文字を表示し、保存ログは省略しません。
+- 推奨サイズは80桁×20行以上。全角文字は2桁扱いです。入力メソッド用に最下部の1行を空けます（`--reserve-lines`）。
+- UTF-8 のロケールと、実際の端末に合った `TERM` / terminfo を使用してください。表示が乱れた場合は Ctrl-L で再描画できます。
+- 会話・読み上げ・入力の見出しは基本色のシアン＋太字で強調します。色非対応端末では太字のみになります。
+- Raspberry Pi Zero 2 W と fbterm + uim-fep の実機では未検証です。変換中の描画・候補表示・キーの競合を確認してください。
+
+初版は会話と読み上げ状況の表示に限定しています。Web の設定編集やセッション再開、従来 CLI のバッチ処理は追加していません。
+
 **クイズ（Web UI）サンプル入力** — 組織 `nokuru`、ワークフロー `quiz`（詳細は design.md §6.7）:
 
 | 段階 | 例 |

@@ -23,6 +23,7 @@ Playwright で画面を操作する。画面下部のキャプションは、ペ
   python demo/make_demo.py --record demo/out        # 画面なしで実行し、demo/out/demo_<日時>.mp4 を作る
 
 実データ（sessions/ など）には触れない。デモ用ルートは、実リポジトリの外に作り、そこだけで git init する。
+MultiRoleStudioCLI の端末画面は対象外。確認手順は docs/MultiRoleStudio/demo.md を参照。
 """
 from __future__ import annotations
 
