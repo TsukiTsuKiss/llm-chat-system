@@ -626,13 +626,13 @@ class WebSession:
 
     def feed_voice(self, event: EngineEvent) -> None:
         self._apply_director_voice_switch(event)
-        if self.voice_enabled and self.voice is not None:
+        if self.voice is not None and (self.voice_enabled or event.type == "turn_start"):
             tag = self.renderer.last_done_idx if event.type == "step_done" else None
             self.voice.handle(event, tag)
 
     def mark_turn_end(self) -> None:
-        if self.voice_enabled and self.voice is not None:
-            self.voice.timeline.add("turn_end")
+        if self.voice is not None:
+            self.voice.mark_turn_end()
 
     def close_engine(self) -> str:
         if self.engine is None or self.engine.state is None or not self.engine.state.started:

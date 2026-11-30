@@ -17,6 +17,7 @@
   #nowline .dot { margin: 0 6px 0 0; }
   #nowline .dot + b + .dot, #nowline b + .dot { margin-left: 18px; }
   #nowline b { color: #e6e9ef; font-weight: 600; }
+  #warning { padding: 0 20px 6px; color: #ffd37a; font-size: 13px; }
   #script { display: none; margin: 10px 20px 0; max-height: 200px; overflow-y: auto; border: 1px solid #2a3140; border-radius: 6px; background: #161b26; position: relative; }
   body.embedded #script { display: none; }
   .line { padding: 6px 12px; border-left: 3px solid transparent; color: #8d97a8; font-size: 13px; line-height: 1.5; white-space: pre-wrap; }
@@ -78,6 +79,7 @@
   <label class="replay-only"><input type="checkbox" id="sound" checked> 音声を鳴らす</label>
   <span id="nowline"></span>
 </div>
+<div id="warning"></div>
 <div id="stage">
   <canvas id="labels"></canvas>
   <div id="view"><canvas id="chart"></canvas></div>
@@ -86,7 +88,7 @@
 <div id="legend">
   <span class="dot" style="background:#4f6bed"></span>LLM 回答
   <span class="dot" style="background:#f0a030"></span>音声合成（ENGINE ごと。左の灯: 緑=待機 / 赤=合成中）
-  <span class="dot" style="background:#e5484d"></span>ブラウザ再生
+  <span class="dot" style="background:#e5484d"></span>再生
 </div>
 <script>
 const DATA = __DATA__;
@@ -120,6 +122,7 @@ if (DATA.fit_height && window.frameElement) {
   }).observe(document.body);
 }
 $("meta").textContent = [DATA.title, DATA.session_id].filter(Boolean).join("  ");
+$("warning").textContent = (DATA.warnings || []).join(" ");
 
 const talentOf = (file) => file.replace(/^(?:u)?\d+_/, "").replace(/\.wav$/, "");
 const hostOf = (url) => { try { return new URL(url).hostname; } catch (_) { return url; } };
@@ -167,7 +170,8 @@ function buildModel(events) {
   for (const e of events) if (e.kind === "utterance") utterances[e.file] = e;
   const scripts = events
     .filter((e) => e.kind === "utterance_text")
-    .map((e) => ({ file: e.file, t: e.t, name: nameOf(e.talent_id), text: e.text }));
+    .map((e) => ({ file: e.file, t: e.t, name: nameOf(e.talent_id), text: (e.unresolved ? "（順序不明）" : "") + e.text }))
+    .sort((a, b) => a.t - b.t);
 
   const engines = [];
   for (const url of (DATA.engines || [])) if (url && !engines.includes(url)) engines.push(url);
@@ -190,6 +194,10 @@ function buildModel(events) {
     if (e.kind !== "play_start") continue;
     const known = utterances[e.file];
     plays.push({ start: e.t, end: e.t + (known ? known.duration : 0), file: e.file, label: nameOf(talentOf(e.file)), chunks: known ? known.chunks : null });
+  }
+  for (const e of events) {
+    if (e.kind !== "speaker_play" || e.failed || !(e.end > e.t)) continue;
+    plays.push({ start: e.t, end: e.end, file: e.file, offset: e.offset || 0, label: nameOf(talentOf(e.file)) });
   }
   for (const e of events) {
     if (e.kind !== "play_stop") continue;
@@ -232,7 +240,7 @@ function buildModel(events) {
     lanes.push({ label: hostOf(url), led: true, bars: synth.filter((b) => b.engine === url), color: "#f0a030" });
   }
   if (plays.length || LIVE || DATA.play_lane) {
-    lanes.push({ label: "ブラウザ再生", bars: plays, color: "#e5484d" });
+    lanes.push({ label: events.some((e) => e.kind === "speaker_play") ? "スピーカー再生" : "ブラウザ再生", bars: plays, color: "#e5484d" });
   }
 
   for (const lane of lanes) {
@@ -316,31 +324,29 @@ function pxPerSec() {
 }
 
 function resetAudio() {
-  for (const p of model.plays) { if (audios[p.file]) audios[p.file].pause(); p.active = false; }
+  for (const a of Object.values(audios)) { a.pause(); a._studioPlay = null; }
 }
 
 function syncAudio() {
   const on = playing && $("sound").checked;
-  for (const p of model.plays) {
-    const a = audios[p.file];
-    if (!a) continue;
-    const inside = now >= p.start && now < p.end;
-    if (inside && on) {
-      const pos = now - p.start;
-      if (!p.active) {
+  for (const [file, a] of Object.entries(audios)) {
+    const p = model.plays.find((item) => item.file === file && now >= item.start && now < item.end);
+    if (p && on) {
+      const pos = (p.offset || 0) + now - p.start;
+      if (a._studioPlay !== p) {
         // 再生成の完了前に読み込みに失敗していたら、読み込み直す
         if (a.error) { a.src = `${BASE}${p.file}?r=${Date.now()}`; a.load(); }
         a.currentTime = pos;
         a.playbackRate = speed();
         a.play().catch(() => {});
-        p.active = true;
+        a._studioPlay = p;
       } else if (!a.ended && Math.abs(a.currentTime - pos) > 0.5) {
         a.currentTime = pos;
       }
       a.playbackRate = speed();
-    } else if (p.active) {
+    } else if (a._studioPlay) {
       a.pause();
-      p.active = false;
+      a._studioPlay = null;
     }
   }
 }

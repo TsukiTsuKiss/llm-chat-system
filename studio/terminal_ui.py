@@ -257,6 +257,8 @@ class TerminalSession:
                             reply = self.replies.get()
                 finally:
                     gen.close()
+                if voice:
+                    voice.mark_turn_end()
                 self.events.put(EngineEvent("ui_turn_done", {}))
         except Exception as exc:
             self.events.put(EngineEvent("ui_error", {"text": f"{type(exc).__name__}: {exc}"}))

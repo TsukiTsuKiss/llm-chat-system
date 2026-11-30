@@ -464,7 +464,7 @@ def scene_session(d: Demo, args) -> None:
     d.wait(3.0)
 
     if not args.no_voice:
-        d.caption("タイミング再生: 回答・音声合成・再生の時刻を、あとから見直せます", 2.5)
+        d.caption("タイミング再生: 質問・回答と音声合成・再生の流れを、あとから見直せます", 2.5)
         open_timing_replay(d)
         page.locator("#studio-session-timing iframe").scroll_into_view_if_needed()
         d.wait(5.0)

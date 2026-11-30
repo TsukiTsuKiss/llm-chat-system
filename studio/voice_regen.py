@@ -28,7 +28,8 @@ def missing_audio_files(root: Path, session_id: str) -> list[str]:
         return []
     audio_dir = Path(root) / "sessions" / "audio" / session_id
     return [
-        e["file"] for e in data["events"] if e.get("kind") == "utterance_text" and not (audio_dir / e["file"]).is_file()
+        e["file"] for e in data["events"]
+        if e.get("kind") == "utterance_text" and not e.get("text_only") and not (audio_dir / e["file"]).is_file()
     ]
 
 
@@ -39,7 +40,8 @@ def regenerate_audio(root: Path, session_id: str, *, urls: list[str], force: boo
     targets = [
         e
         for e in data["events"]
-        if e.get("kind") == "utterance_text" and (force or not (audio_dir / e["file"]).is_file())
+        if e.get("kind") == "utterance_text" and not e.get("text_only")
+        and (force or not (audio_dir / e["file"]).is_file())
     ]
     result = RegenResult()
     if not targets:

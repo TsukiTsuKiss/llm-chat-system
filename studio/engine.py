@@ -41,6 +41,7 @@ class EngineState:
     logger: SessionLogger | None = None
     histories: RoleHistories = field(default_factory=RoleHistories)
     step_number: int = 0
+    turn_number: int = 0
     stream: bool = True
     temperature: float | None = 0.7
     attachment_context: str = ""
@@ -233,6 +234,8 @@ class SessionEngine:
 
         context_chunks = chunks_to_log(rag_resolution.chunks) if rag_resolution.chunks else None
         state.logger.log_user_input(user_text, attachments=attachments, context_chunks=context_chunks)
+        state.turn_number += 1
+        yield EngineEvent("turn_start", {"turn": state.turn_number})
 
         workflow, bindings = self._resolve_workflow()
         quota_blocked = False

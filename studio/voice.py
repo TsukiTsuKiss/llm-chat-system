@@ -55,7 +55,7 @@ def _play_with_command(player: list[str], wav: bytes) -> None:
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
         tmp.write(wav)
     try:
-        subprocess.run([*player, tmp.name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        subprocess.run([*player, tmp.name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
 
@@ -732,6 +732,7 @@ class VoiceReader:
         self._names: dict[str, str] = {}
         self._out_dir: Path | None = None
         self._count = 0
+        self._turn: int | None = None
         self._failed = False
         # 回答・合成・再生の時刻の記録（replay.html の元データ）
         self.timeline = TimelineRecorder()
@@ -742,7 +743,7 @@ class VoiceReader:
         self._queue: queue.Queue[tuple[Path, str, dict[str, Any]] | None] = queue.Queue()
         self._pending: queue.Queue[tuple[Path, list[Future[bytes | None]], list[str]] | None] = queue.Queue()
         self._tasks: queue.Queue[tuple[str, dict[str, Any], Future[bytes | None], str] | None] = queue.Queue()
-        self._playback: queue.Queue[tuple[bytes, str, str] | None] = queue.Queue()
+        self._playback: queue.Queue[tuple[bytes, str, str, int, float] | None] = queue.Queue()
         self._engine_workers = [
             threading.Thread(target=self._engine_loop, daemon=True) for _ in range(len(urls) + len(self._removed))
         ]
@@ -758,18 +759,27 @@ class VoiceReader:
     def begin_session(self, session_id: str) -> None:
         self._out_dir = self._root / "sessions" / "audio" / session_id
         self._count = 0
+        self._turn = None
         self.timeline.begin(self._out_dir, session_id)
+
+    def mark_turn_end(self) -> None:
+        self.timeline.add("turn_end", **({"turn": self._turn} if self._turn is not None else {}))
 
     def handle(self, event: Any, tag: Any = None) -> None:
         if event.type == "session_start":
             self.begin_session(event.payload["session_id"])
             return
+        if event.type == "turn_start":
+            self._turn = event.payload["turn"]
+            self.timeline.add("turn_start", turn=self._turn)
+            return
+        turn = {"turn": self._turn} if self._turn is not None else {}
         if event.type == "step_start":
             self._names[event.payload["talent_id"]] = event.payload.get("display_name") or event.payload["talent_id"]
             self._actions[event.payload["talent_id"]] = event.payload.get("action") or ""
             self._slots[event.payload["talent_id"]] = event.payload.get("slot") or ""
             self.timeline.add(
-                "step_start", talent_id=event.payload["talent_id"], name=event.payload.get("display_name")
+                "step_start", talent_id=event.payload["talent_id"], name=event.payload.get("display_name"), **turn
             )
             return
         if event.type != "step_done" or self._out_dir is None:
@@ -777,7 +787,7 @@ class VoiceReader:
         talent_id = event.payload["talent_id"]
         self._names[talent_id] = event.payload.get("display_name") or talent_id
         self.timeline.add(
-            "step_done", talent_id=talent_id, name=event.payload.get("display_name"), elapsed=event.payload.get("elapsed")
+            "step_done", talent_id=talent_id, name=event.payload.get("display_name"), elapsed=event.payload.get("elapsed"), **turn
         )
         entry = self._mapping.get(talent_id)
         if entry is None:
@@ -795,6 +805,7 @@ class VoiceReader:
         self._count += 1
         path = self._out_dir / f"{self._count:02d}_{talent_id}.wav"
         extra = {"variant": variant} if variant else {}
+        extra.update(turn)
         if slot in self._roles:
             extra["slot"] = slot  # 再生成で、役割の話し方を再現する
         self.timeline.add("utterance_text", file=path.name, talent_id=talent_id, text=shown, **extra)
@@ -831,16 +842,19 @@ class VoiceReader:
             wavs: list[bytes] = []
             # 区切りごとの [文字数, 秒数]。再生側が、読んでいる位置を推定するのに使う
             parts: list[list[float]] = []
-            for future, chunk in zip(futures, chunks):
+            offset = 0.0
+            for index, (future, chunk) in enumerate(zip(futures, chunks), 1):
                 wav = future.result()
                 if self._failed:
                     break
                 if wav is None:
                     continue
                 wavs.append(wav)
-                parts.append([len(chunk), _bytes_duration(wav)])
+                duration = _bytes_duration(wav)
+                parts.append([len(chunk), duration])
                 if self._play:
-                    self._playback.put((wav, path.name, chunk))
+                    self._playback.put((wav, path.name, chunk, index, offset))
+                offset += duration
             if wavs:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(join_wavs(wavs))
@@ -931,11 +945,16 @@ class VoiceReader:
 
     def _playback_loop(self) -> None:
         while (job := self._playback.get()) is not None:
-            wav, file, text = job
+            wav, file, text, index, offset = job
             if self._play:
                 self._notify_progress("play_start", file, text=text)
                 try:
-                    self._play_one(wav)
+                    began = self.timeline.now()
+                    played = self._play_one(wav)
+                    self.timeline.add(
+                        "speaker_play", t=began, end=round(self.timeline.now(), 3),
+                        file=file, chunk=index, offset=offset, failed=not played,
+                    )
                 finally:
                     self._notify_progress("play_stop", file)
 
@@ -944,7 +963,7 @@ class VoiceReader:
             talent_id = file.removesuffix(".wav").partition("_")[2]
             self.on_progress(VoiceProgress(kind, talent_id, self._names.get(talent_id, talent_id), text, engine))
 
-    def _play_one(self, wav: bytes) -> None:
+    def _play_one(self, wav: bytes) -> bool:
         # 再生に失敗しても、スレッドを止めない（止まると以降の発言が読まれない）。デバイスが一瞬使えない場合に備え、1 回だけやり直す
         for attempt in range(2):
             try:
@@ -952,9 +971,10 @@ class VoiceReader:
                     winsound.PlaySound(wav, winsound.SND_MEMORY)
                 else:
                     _play_with_command(self._player, wav)
-                return
-            except (RuntimeError, OSError) as exc:
+                return True
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
                 if attempt == 0:
                     time.sleep(0.3)
                     continue
                 print(f"[voice] 再生に失敗したので、この音声を飛ばします（wav は保存済み）: {exc}", file=sys.stderr)
+        return False

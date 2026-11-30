@@ -128,13 +128,136 @@ def _user_input_texts(root: Path, session_id: str) -> list[str]:
         if record.get("type") != "user_input":
             continue
         shown = clean_for_speech(str(record.get("text") or ""), strip_backstage=False)
-        if shown:
-            texts.append(shown)
+        texts.append(shown)
     return texts
 
 
+def _infer_legacy_turns(root: Path, session_id: str, events: list[dict[str, Any]]) -> bool:
+    """旧記録の単一 step ターンだけを、ログとタイムラインの順序から対応づける。"""
+    from studio.session_report import read_jsonl, session_log_path
+
+    records = read_jsonl(session_log_path(root, session_id))
+    turns: list[list[str]] = []
+    for record in records:
+        if record.get("type") == "user_input":
+            turns.append([])
+        elif record.get("type") == "step" and turns:
+            turns[-1].append(record.get("talent_id"))
+        elif record.get("type") in ("step_error", "user_interrupt"):
+            return False
+    starts = [e for e in events if e.get("kind") == "step_start"]
+    dones = [e for e in events if e.get("kind") == "step_done"]
+    if not turns or any(len(turn) != 1 for turn in turns) or len(starts) != len(turns) or len(dones) != len(turns):
+        return False
+    for turn, start, done in zip(turns, starts, dones):
+        if turn[0] != start.get("talent_id") or turn[0] != done.get("talent_id"):
+            return False
+        if not isinstance(start.get("t"), (int, float)) or not isinstance(done.get("t"), (int, float)):
+            return False
+    for index, (start, done) in enumerate(zip(starts, dones), 1):
+        start["turn"] = done["turn"] = index
+        next_start = starts[index]["t"] if index < len(starts) else float("inf")
+        for event in events:
+            if (event.get("kind") == "utterance_text" and event.get("talent_id") == start.get("talent_id")
+                    and done["t"] <= event.get("t", -1) < next_start):
+                event["turn"] = index
+        events.append({"kind": "turn_start", "t": start["t"], "turn": index, "estimated": True})
+    return True
+
+
+def _shift_turns(events: list[dict[str, Any]], turn: int, boundary: float, delta: float) -> None:
+    if delta <= 1e-9:
+        return
+    files = {
+        e["file"]: e["turn"] for e in events
+        if e.get("kind") == "utterance_text" and isinstance(e.get("turn"), int) and e.get("file")
+    }
+    for event in events:
+        stamp = event.get("t")
+        if not isinstance(stamp, (int, float)):
+            continue
+        event_turn = event.get("turn", files.get(event.get("file")))
+        if isinstance(event_turn, int):
+            shift = event_turn >= turn
+        else:
+            shift = stamp >= boundary
+        if shift:
+            event["t"] = round(stamp + delta, 3)
+            if isinstance(event.get("end"), (int, float)):
+                event["end"] = round(event["end"] + delta, 3)
+
+
+def _prior_audio_end(events: list[dict[str, Any]], turn: int) -> float:
+    files = {
+        e["file"] for e in events
+        if e.get("kind") == "utterance_text" and isinstance(e.get("turn"), int)
+        and e["turn"] < turn and e.get("file")
+    }
+    cursor = 0.0
+    for utterance in sorted(
+        (e for e in events if e.get("kind") == "utterance" and e.get("file") in files),
+        key=lambda e: e.get("t", 0),
+    ):
+        file = utterance["file"]
+        stops = [
+            float(e["t"]) for e in events
+            if e.get("kind") == "play_stop" and e.get("file") == file and isinstance(e.get("t"), (int, float))
+        ]
+        stops.extend(
+            float(e["end"]) for e in events
+            if e.get("kind") == "speaker_play" and e.get("file") == file
+            and not e.get("failed") and isinstance(e.get("end"), (int, float))
+        )
+        if stops:
+            cursor = max(cursor, max(stops))
+        else:
+            starts = [
+                float(e["t"]) for e in events
+                if e.get("kind") == "play_start" and e.get("file") == file and isinstance(e.get("t"), (int, float))
+            ]
+            cursor = max(cursor, float(utterance.get("t", 0)), *starts) + float(utterance.get("duration", 0))
+        cursor += _USER_PLAY_GAP
+    return cursor
+
+
+def _include_unvoiced_steps(root: Path, session_id: str, events: list[dict[str, Any]], warnings: list[str]) -> None:
+    from studio.session_report import read_jsonl, session_log_path
+
+    steps: dict[int, list[dict[str, Any]]] = {}
+    turn = 0
+    for record in read_jsonl(session_log_path(root, session_id)):
+        if record.get("type") == "user_input":
+            turn += 1
+        elif record.get("type") == "step" and turn:
+            steps.setdefault(turn, []).append(record)
+    for number, records in steps.items():
+        done = [(i, e) for i, e in enumerate(events) if e.get("kind") == "step_done" and e.get("turn") == number]
+        if len(done) != len(records) or any(
+            e.get("talent_id") != record.get("talent_id") for (_, e), record in zip(done, records)
+        ):
+            warning = "一部の回答はタイミング記録と対応できず、発言一覧に表示できません。"
+            if warning not in warnings:
+                warnings.append(warning)
+            continue
+        for index, ((position, event), record) in enumerate(zip(done, records)):
+            next_done = done[index + 1][0] if index + 1 < len(done) else len(events)
+            candidates = events if len(done) == 1 else events[position + 1:next_done]
+            has_text = any(
+                e.get("kind") == "utterance_text" and e.get("turn") == number
+                and e.get("talent_id") == event.get("talent_id")
+                for e in candidates
+            )
+            text = str(record.get("text") or "").strip()
+            if not has_text and text:
+                events.append({
+                    "kind": "utterance_text", "t": event["t"], "turn": number,
+                    "file": f"text{number}_{index}_{event['talent_id']}.wav",
+                    "talent_id": event["talent_id"], "text": text, "text_only": True,
+                })
+
+
 def _inject_user_replay(
-    root: Path, session_id: str, events: list[dict[str, Any]]
+    root: Path, session_id: str, events: list[dict[str, Any]], warnings: list[str]
 ) -> list[dict[str, Any]]:
     """セッションログの user_input を、再生用の発言として timeline に差し込む（ライブの記録は変えない）。"""
     from studio.voice import USER_VOICE_ID, _safe_duration
@@ -146,6 +269,15 @@ def _inject_user_replay(
         return events
 
     events = [dict(event) for event in events]
+    has_turns = any(e.get("kind") == "turn_start" for e in events)
+    if not has_turns and not any(e.get("kind") == "turn_end" for e in events):
+        if _infer_legacy_turns(root, session_id, events):
+            has_turns = True
+            warnings.append("ターンの順序はセッションログから推定しています。入力時刻は記録されていません。")
+        else:
+            warnings.append("ターンの対応を復元できません。一部の質問は音声再生されません。")
+    if has_turns:
+        _include_unvoiced_steps(root, session_id, events, warnings)
     audio_dir = Path(root) / "sessions" / "audio" / session_id
     turn_ends = [
         float(e["t"])
@@ -153,11 +285,38 @@ def _inject_user_replay(
         if e.get("kind") == "turn_end" and isinstance(e.get("t"), (int, float))
     ]
     extra: list[dict[str, Any]] = []
+    last_user_end = 0.0
     for index, text in enumerate(texts):
+        if not text:
+            continue
         filename = f"u{index + 1:02d}_{USER_VOICE_ID}.wav"
         wav_path = audio_dir / filename
         duration = _safe_duration(wav_path) if wav_path.is_file() else 0.0
-        if index == 0:
+        turn_start = next(
+            (e for e in events if e.get("kind") == "turn_start" and e.get("turn") == index + 1),
+            None,
+        )
+        if has_turns and turn_start is not None:
+            turn_t = float(turn_start["t"])
+            next_t = min(
+                (float(e["t"]) for e in events
+                 if e.get("turn") == index + 1 and e.get("kind") == "step_start"),
+                default=None,
+            )
+            insert_t = max(turn_t, _prior_audio_end(events, index + 1), last_user_end)
+            if next_t is not None:
+                needed = insert_t + duration + _USER_PLAY_GAP
+                if next_t < needed:
+                    _shift_turns(events, index + 1, next_t, needed - next_t)
+        elif has_turns or (index > 0 and index - 1 >= len(turn_ends)):
+            extra.append({
+                "kind": "utterance_text", "t": 0.0, "file": filename,
+                "talent_id": USER_VOICE_ID, "text": text, "unresolved": True,
+            })
+            if "ターンの対応を復元できません。一部の質問は音声再生されません。" not in warnings:
+                warnings.append("ターンの対応を復元できません。一部の質問は音声再生されません。")
+            continue
+        elif index == 0:
             insert_t = 0.0
             next_t = min(_activity_times(events), default=None)
             if duration > 0 and next_t is not None:
@@ -197,6 +356,7 @@ def _inject_user_replay(
             extra.append({"kind": "utterance", "t": insert_t, "file": filename, "duration": duration})
             extra.append({"kind": "play_start", "t": insert_t, "file": filename})
             extra.append({"kind": "play_stop", "t": round(insert_t + duration, 3), "file": filename})
+            last_user_end = insert_t + duration + _USER_PLAY_GAP
     return [*events, *extra]
 
 
@@ -258,12 +418,37 @@ def replay_data(root: Path, session_id: str, *, base: str = "") -> dict[str, Any
     names = dict(meta.get("talents") or {})
     names.setdefault(USER_VOICE_ID, USER_VOICE_LABEL)
     filled = _backfill_utterance_text(root, session_id, events, meta)
+    filled = [dict(event) for event in filled]
+    from studio.voice import _safe_duration
+
+    utterance_files = {e.get("file") for e in filled if e.get("kind") == "utterance"}
+    for event in list(filled):
+        if event.get("kind") != "utterance_text" or not event.get("file"):
+            continue
+        path = audio_dir / event["file"]
+        if event["file"] not in utterance_files and path.is_file():
+            duration = _safe_duration(path)
+            if duration > 0:
+                filled.append({"kind": "utterance", "t": event["t"], "file": event["file"], "duration": duration})
+    warnings: list[str] = []
+    replay_events = _inject_user_replay(root, session_id, filled, warnings)
+    if any(e.get("kind") == "speaker_play" for e in events):
+        warnings.append("スピーカー再生の時刻は再生処理の開始・終了時刻です。")
+    if any(e.get("kind") == "speaker_play" and e.get("failed") for e in events):
+        warnings.append("スピーカー再生に失敗した文があります。")
+    recorded_files = {
+        e.get("file") for e in events
+        if e.get("kind") == "play_start" or (e.get("kind") == "speaker_play" and not e.get("failed"))
+    }
+    if any(e.get("kind") == "utterance" and e.get("file") not in recorded_files for e in events):
+        warnings.append("再生時刻の記録がない音声は合成時刻と長さから推定しています。")
     return {
         "session_id": session_id,
         "title": title,
         "organization": meta.get("organization"),
         "names": names,
-        "events": _inject_user_replay(root, session_id, filled),
+        "events": replay_events,
+        "warnings": warnings,
         "base": base,
     }
 

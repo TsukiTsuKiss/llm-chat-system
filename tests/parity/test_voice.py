@@ -8,6 +8,8 @@ import urllib.error
 import wave
 from pathlib import Path
 
+import pytest
+
 from studio import voice
 from studio.engine import EngineEvent
 from studio.voice import VoiceReader, clean_for_speech, join_wavs, load_voice_mapping, split_for_speech
@@ -96,6 +98,47 @@ def test_voice_progress_reports_chunk_only_when_playback_starts(tmp_path: Path, 
     assert len([event for event in progress if event.kind == "play_stop"]) == 2
     assert len([event for event in progress if event.kind == "synth_start"]) == 2
     assert len([event for event in progress if event.kind == "synth_stop"]) == 2
+
+
+def test_voice_records_turns_and_speaker_chunks(tmp_path: Path, monkeypatch):
+    from studio.session_report import read_jsonl
+
+    monkeypatch.setattr(voice, "_find_player", lambda: ["fake-player"])
+    monkeypatch.setattr(voice, "split_for_speech", lambda _text: ["first", "second"])
+    monkeypatch.setattr(voice, "synthesize", lambda *_args: _wav(b"\x01\x00" * 240))
+    outcomes = iter([True, False])
+    monkeypatch.setattr(VoiceReader, "_play_one", lambda _self, _wav: next(outcomes))
+    reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=True)
+    reader.handle(EngineEvent("session_start", {"session_id": "turns"}))
+    reader.handle(EngineEvent("turn_start", {"turn": 1}))
+    reader.handle(EngineEvent("step_start", {"talent_id": "a"}))
+    reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": "first second"}))
+    reader.mark_turn_end()
+    reader.close()
+    events = read_jsonl(tmp_path / "sessions" / "audio" / "turns" / "timeline.jsonl")
+    assert all(e.get("turn") == 1 for e in events if e["kind"] in {"turn_start", "step_start", "step_done", "utterance_text", "turn_end"})
+    plays = [e for e in events if e["kind"] == "speaker_play"]
+    assert [(e["file"], e["chunk"], e["failed"]) for e in plays] == [
+        ("01_a.wav", 1, False), ("01_a.wav", 2, True)
+    ]
+    assert plays[1]["offset"] > plays[0]["offset"]
+
+
+def test_web_keeps_turn_number_when_voice_is_disabled(tmp_path: Path):
+    from studio.session_report import read_jsonl
+    from studio.web_ui import WebSession
+
+    session = WebSession(root=tmp_path)
+    session.voice = VoiceReader(tmp_path, {}, play=False)
+    session.voice.begin_session("turns")
+    session.voice_enabled = False
+    session.feed_voice(EngineEvent("turn_start", {"turn": 2}))
+    session.voice_enabled = True
+    session.feed_voice(EngineEvent("step_start", {"talent_id": "a"}))
+    session.mark_turn_end()
+    session.voice.close()
+    events = read_jsonl(tmp_path / "sessions" / "audio" / "turns" / "timeline.jsonl")
+    assert [e["turn"] for e in events if e["kind"] in {"turn_start", "step_start", "turn_end"}] == [2, 2, 2]
 
 
 def test_split_for_speech_groups_sentences_by_limit():
@@ -1114,6 +1157,120 @@ def test_replay_injects_user_input_before_talent_audio(tmp_path: Path):
     second_user = next(e for e in data["events"] if e.get("file") == "u02_user.wav" and e["kind"] == "play_start")
     second_talent = next(e for e in data["events"] if e.get("file") == "02_a.wav" and e["kind"] == "play_start")
     assert second_user["t"] < second_talent["t"]
+
+
+@pytest.mark.parametrize("recorded_turns", [True, False])
+def test_replay_restores_three_turns_without_overlapping_prior_audio(tmp_path: Path, recorded_turns: bool):
+    from studio.voice_timeline import replay_data
+
+    session_dir = tmp_path / "sessions"
+    audio_dir = session_dir / "audio" / "turns"
+    audio_dir.mkdir(parents=True)
+    log = [{"type": "session_meta", "organization": "org", "talents": {"a": "A"}}]
+    timeline = []
+    for turn in range(1, 4):
+        log.extend([
+            {"type": "user_input", "text": f"question {turn}"},
+            {"type": "step", "talent_id": "a", "text": f"answer {turn}"},
+        ])
+        start = (turn - 1) * 2.0
+        fields = {"turn": turn} if recorded_turns else {}
+        if recorded_turns:
+            timeline.append({"kind": "turn_start", "t": start, **fields})
+        timeline.extend([
+            {"kind": "step_start", "t": start, "talent_id": "a", **fields},
+            {"kind": "step_done", "t": start + 0.1, "talent_id": "a", **fields},
+            {"kind": "utterance_text", "t": start + 0.1, "talent_id": "a",
+             "file": f"0{turn}_a.wav", "text": f"answer {turn}", **fields},
+            {"kind": "utterance", "t": start + 0.2, "file": f"0{turn}_a.wav", "duration": 5.0},
+        ])
+        (audio_dir / f"u0{turn}_user.wav").write_bytes(_wav(b"\x01\x00" * 24000))
+    (session_dir / "turns.jsonl").write_text("\n".join(json.dumps(r) for r in log), encoding="utf-8")
+    (audio_dir / "timeline.jsonl").write_text("\n".join(json.dumps(r) for r in timeline), encoding="utf-8")
+
+    data = replay_data(tmp_path, "turns")
+    events = data["events"]
+    for turn in range(1, 4):
+        user = next(e for e in events if e.get("kind") == "play_start" and e.get("file") == f"u0{turn}_user.wav")
+        start = next(e for e in events if e.get("kind") == "step_start" and e.get("turn") == turn)
+        assert user["t"] + 1 <= start["t"]
+        if turn > 1:
+            prior = next(e for e in events if e.get("kind") == "utterance" and e.get("file") == f"0{turn - 1}_a.wav")
+            assert user["t"] >= prior["t"] + prior["duration"]
+    assert any("ターンの順序" in warning for warning in data["warnings"]) is not recorded_turns
+
+
+def test_replay_warns_when_legacy_turns_cannot_be_matched(tmp_path: Path):
+    from studio.voice_timeline import replay_data
+
+    audio_dir = tmp_path / "sessions" / "audio" / "ambiguous"
+    audio_dir.mkdir(parents=True)
+    log = [
+        {"type": "session_meta", "organization": "org"},
+        {"type": "user_input", "text": "first"},
+        {"type": "step", "talent_id": "a", "text": "answer"},
+        {"type": "user_input", "text": "second"},
+        {"type": "step", "talent_id": "b", "text": "answer"},
+    ]
+    (tmp_path / "sessions" / "ambiguous.jsonl").write_text("\n".join(json.dumps(r) for r in log), encoding="utf-8")
+    (audio_dir / "timeline.jsonl").write_text(json.dumps({"kind": "step_start", "t": 0, "talent_id": "a"}), encoding="utf-8")
+    data = replay_data(tmp_path, "ambiguous")
+    assert any("復元できません" in warning for warning in data["warnings"])
+    assert any(e.get("unresolved") and e.get("text") == "second" for e in data["events"])
+    assert not any(e.get("kind") == "play_start" and e.get("file") == "u02_user.wav" for e in data["events"])
+
+
+def test_replay_keeps_unvoiced_answer_without_regenerating_it(tmp_path: Path):
+    from studio.voice_regen import missing_audio_files
+    from studio.voice_timeline import replay_data
+
+    audio_dir = tmp_path / "sessions" / "audio" / "silent"
+    audio_dir.mkdir(parents=True)
+    log = [
+        {"type": "session_meta", "organization": "org"},
+        {"type": "user_input", "text": "question"},
+        {"type": "step", "talent_id": "a", "text": "silent answer"},
+    ]
+    events = [
+        {"kind": "turn_start", "t": 0, "turn": 1},
+        {"kind": "step_start", "t": 0.1, "turn": 1, "talent_id": "a"},
+        {"kind": "step_done", "t": 1, "turn": 1, "talent_id": "a"},
+    ]
+    (tmp_path / "sessions" / "silent.jsonl").write_text("\n".join(json.dumps(r) for r in log), encoding="utf-8")
+    (audio_dir / "timeline.jsonl").write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
+    data = replay_data(tmp_path, "silent")
+    text = next(e for e in data["events"] if e.get("text") == "silent answer")
+    assert text["text_only"] is True
+    assert text["file"] not in missing_audio_files(tmp_path, "silent")
+
+
+def test_replay_page_sorts_scripts_and_uses_speaker_chunk_offsets():
+    from playwright.sync_api import sync_playwright
+    from studio.voice_timeline import _render_page
+
+    data = {
+        "warnings": ["推定した箇所があります"],
+        "names": {"user": "あなた", "a": "A"},
+        "events": [
+            {"kind": "utterance_text", "t": 2, "file": "01_a.wav", "talent_id": "a", "text": "answer"},
+            {"kind": "utterance_text", "t": 0, "file": "u01_user.wav", "talent_id": "user", "text": "question"},
+            {"kind": "utterance", "t": 2, "file": "01_a.wav", "duration": 2},
+            {"kind": "speaker_play", "t": 3, "end": 4, "file": "01_a.wav", "offset": 0},
+            {"kind": "speaker_play", "t": 5, "end": 6, "file": "01_a.wav", "offset": 1},
+        ],
+    }
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium がインストールされていません")
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.set_content(_render_page(data))
+            assert page.locator("#warning").inner_text() == "推定した箇所があります"
+            assert page.evaluate("model.scripts.map(s => s.text)") == ["question", "answer"]
+            assert page.evaluate("model.plays.map(p => p.offset)") == [0, 1]
+        finally:
+            browser.close()
 
 
 def test_missing_audio_includes_user_input(tmp_path: Path):

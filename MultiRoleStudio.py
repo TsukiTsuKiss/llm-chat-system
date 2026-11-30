@@ -225,6 +225,7 @@ def run_batch(args: argparse.Namespace) -> int:
         if voice:
             voice.handle(event)
     if voice:
+        voice.mark_turn_end()
         voice.close()
     return 0
 
@@ -275,6 +276,9 @@ def run_interactive(args: argparse.Namespace) -> int:
                 event = next(gen)
             except StopIteration:
                 break
+
+        if voice:
+            voice.mark_turn_end()
 
     if engine.state and engine.state.started:
         end_event = engine.finish()

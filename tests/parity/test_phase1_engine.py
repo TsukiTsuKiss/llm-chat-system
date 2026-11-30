@@ -38,6 +38,15 @@ def test_direct_send_mock_batch(studio_root: Path) -> None:
     assert step_done.payload["cost"] == 0
 
 
+def test_turn_start_follows_each_logged_user_input(studio_root: Path) -> None:
+    ctx = load_session_context("solo", studio_root)
+    engine = SessionEngine(ctx)
+    first = list(engine.run_turn("first", stream=False))
+    second = list(engine.run_turn("second", stream=False))
+    assert [e.payload["turn"] for e in first + second if e.type == "turn_start"] == [1, 2]
+    assert [e.type for e in first].index("turn_start") < [e.type for e in first].index("step_start")
+
+
 def test_jsonl_log_structure(studio_root: Path) -> None:
     MockAssistant.reset()
     ctx = load_session_context("solo", studio_root)
