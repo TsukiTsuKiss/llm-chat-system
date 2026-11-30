@@ -87,6 +87,8 @@
 
 #### セットアップ
 
+solo のサンプルは Groq の実モデルを指定しています。利用には `GROQ_API_KEY` が必要で、実行時に費用が発生する場合があります。コピー後、利用可能なプロバイダーとモデルに変更できます。API を使わずに試す場合は `solo_bot` を `{"assistant": "mock"}` に変更してください。ウェブ検索を使う場合は、人材の `web_search` を `true` にし、起動時にもウェブ検索を有効にします。
+
 ```bash
 pip install -r requirements.txt          # .venv13 推奨
 cp organizations/solo/model_mapping.example.json organizations/solo/model_mapping.json
@@ -281,7 +283,7 @@ python MultiRoleStudio.py --org quiz_evaluation --benchmark samples/benchmark/qu
 
 **準備**
 
-1. `organizations/broadcast_studio/model_mapping.example.json`（mock）をコピーして `model_mapping.json` を作り、人材ごとに `assistant` / `model` を設定する。検索する人材には `"web_search": true` を付け、**検索対応のプロバイダ**（ChatGPT / Gemini / Anthropic / Groq 等。`SakuraAI` は不可）を割り当てる。
+1. `organizations/broadcast_studio/model_mapping.example.json`（実 LLM の設定例）をコピーして `model_mapping.json` を作り、利用できる `assistant` / `model` に変更する。検索する人材には `"web_search": true` を付け、**検索対応のプロバイダ**（ChatGPT / Gemini / Anthropic / Groq 等。`SakuraAI` は不可）を割り当てる。検索には起動時のウェブ検索の有効化も必要。各プロバイダーの API キーが必要で、実行時に費用が発生する場合がある。API なしの試行には各人材を `{"assistant": "mock"}` にする。
 2. [VOICEVOX](https://voicevox.hiroshiba.jp/) を起動しておく（アプリ版でも ENGINE 単体でもよい。既定は `http://127.0.0.1:50021`）。
 3. 人材の既定の声は `talents/<id>.json` の `voice` に書く（`{"engine": "voicevox", "speaker": 14, "label": "冥鳴ひまり"}`）。組織だけ変えたいときや、`when_action` など組織固有の設定は、`voice_mapping.example.json` をコピーして `organizations/broadcast_studio/voice_mapping.json` を作る。
 

@@ -46,7 +46,7 @@ python -m playwright install chromium
 
 - 読み上げのシーンには VOICEVOX が必要（`--voicevox-url` で接続先を指定する。カンマ区切りで複数指定できる）。複数台を指定すると、文単位で並列に合成し、ライブのタイムラインに ENGINE ごとの合成が並んで映る。
 - API キーは、通常の起動と同じく環境変数で渡す。
-- 実 LLM を使う場合は、`organizations/broadcast_studio/model_mapping.example.json` を `model_mapping.json` にコピーし、使用するモデルを設定する。`--mock` ではコピー不要。
+- 実 LLM を使う場合は、実モデルの設定例 `organizations/broadcast_studio/model_mapping.example.json` を `model_mapping.json` にコピーし、利用できるプロバイダーとモデルに変更する。API キーが必要で、実行時に費用が発生する場合がある。`--mock` ではコピー不要で、LLM API を呼び出さない。
 - `--record` には ffmpeg が必要（PATH に通す）。
 
 ## 実行

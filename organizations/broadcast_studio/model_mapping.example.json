@@ -1,9 +1,9 @@
 {
-  "midori": { "assistant": "mock" },
-  "akari": { "assistant": "mock" },
-  "souta": { "assistant": "mock" },
-  "gou": { "assistant": "mock" },
-  "haruka": { "assistant": "mock" },
-  "kento": { "assistant": "mock" },
-  "yuuma": { "assistant": "mock" }
+  "midori": { "assistant": "Gemini", "model": "gemini-2.5-flash", "web_search": true },
+  "akari": { "assistant": "Groq", "model": "openai/gpt-oss-120b", "web_search": false },
+  "souta": { "assistant": "Gemini", "model": "gemini-2.5-flash", "web_search": true },
+  "gou": { "assistant": "Groq", "model": "openai/gpt-oss-120b", "web_search": true },
+  "haruka": { "assistant": "Gemini", "model": "gemini-2.5-flash", "web_search": true },
+  "kento": { "assistant": "Groq", "model": "openai/gpt-oss-120b", "web_search": true },
+  "yuuma": { "assistant": "Gemini", "model": "gemini-2.5-flash", "web_search": true }
 }

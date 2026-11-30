@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator
 
+from studio.assistants import web_search_tool_for
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ORG_CONFIGS = sorted((REPO_ROOT / "organizations").glob("*/config.json"))
 TALENT_FILES = sorted((REPO_ROOT / "talents").glob("*.json"))
@@ -57,3 +59,17 @@ def test_model_mapping_example_covers_members(path: Path) -> None:
     if not example.is_file():
         pytest.skip("model_mapping.example.json なし")
     assert set(_load(example)) == set(_load(path)["talent_ids"])
+
+
+@pytest.mark.parametrize("org", ["solo", "broadcast_studio"])
+def test_real_model_mapping_example_matches_catalog(org: str) -> None:
+    example = _load(REPO_ROOT / "organizations" / org / "model_mapping.example.json")
+    schema = _load(REPO_ROOT / "schemas" / "model_mapping.schema.json")
+    catalog = _load(REPO_ROOT / "ai_assistants_config.json")
+    Draft202012Validator(schema).validate(example)
+    for entry in example.values():
+        assistant = catalog[entry["assistant"]]
+        assert entry["model"] in assistant["models"]
+        assert isinstance(entry["web_search"], bool)
+        if entry["web_search"]:
+            assert web_search_tool_for(entry["assistant"], assistant) is not None

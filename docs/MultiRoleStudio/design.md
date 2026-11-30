@@ -498,7 +498,7 @@ UI 初期値（stream / temperature）は組織 config には置かず、`studio
 | `talents/*.json` | キャラクター定義（共有可） | ✅ commit |
 | `organizations/<org>/config.json` | 構造定義（共有可） | ✅ commit |
 | `organizations/<org>/model_mapping.json` | 環境依存（個人差あり） | ❌ .gitignore |
-| `organizations/<org>/model_mapping.example.json` | テンプレ（mock 既定） | ✅ commit |
+| `organizations/<org>/model_mapping.example.json` | テンプレ（原則 mock、solo / broadcast_studio は実 LLM 設定例） | ✅ commit |
 | `organizations/<org>/model_mapping.providers.example.json` | テンプレ（実 LLM・model 付き） | ✅ commit（任意） |
 
 **`model` 文字列の引用元（確定）**: `ai_assistants_config.json` を正本とし、
@@ -534,9 +534,10 @@ UI 初期値（stream / temperature）は組織 config には置かず、`studio
 4. Phase 1 から実装する（パリティ試験の前提）
 
 ユーザーは `.example` をコピーして自分の環境に合わせて書き換える。
-**mock テスト用**は `model_mapping.example.json`（`assistant: mock`）、
+**mock テスト用**は `assistant: mock` の `model_mapping.example.json`、
 **実 LLM 用**は `model_mapping.providers.example.json` をコピーし、
 `model` は上記 CSV / JSON の `model` 列を引用する。
+`solo/model_mapping.example.json` と `broadcast_studio/model_mapping.example.json` は例外として実 LLM と `web_search` の設定例を示す。コピー後は契約・利用可能モデルに合わせて変更する。API キーが必要で、実行時には費用が発生しうる。API なしの試行では全人材を `{"assistant": "mock"}` にする。
 `assistant` の実体（プロバイダー・APIクラス・モデル一覧）は `ai_assistants_config.json` を
 正本として使用する（読み込みロジックは `studio/loader.py` へ移植。6.5 節）。
 
