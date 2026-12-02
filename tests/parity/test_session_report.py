@@ -6,22 +6,25 @@ import json
 from pathlib import Path
 
 from studio.session_report import (
+    DIRECT_WORKFLOW_LABEL,
     export_session_markdown,
     generate_session_markdown,
     list_sessions,
     load_session_markdown,
     parse_session_timestamp,
     read_jsonl,
+    session_dropdown_choices,
+    session_filter_options,
     summarize_session,
 )
 
 
-def _write_sample_log(path: Path) -> None:
+def _write_sample_log(path: Path, *, organization: str = "solo", workflow: str | None = None) -> None:
     records = [
         {
             "type": "session_meta",
-            "organization": "solo",
-            "workflow": None,
+            "organization": organization,
+            "workflow": workflow,
             "parent_session_id": None,
             "talents": {"solo_bot": "ソロBot"},
             "models": {"solo_bot": {"assistant": "mock"}},
@@ -64,6 +67,52 @@ def test_list_sessions_newest_first(tmp_path: Path) -> None:
 
     summaries = list_sessions(tmp_path)
     assert [item.session_id for item in summaries] == ["20260201_120000", "20260101_120000"]
+
+
+def test_session_dropdown_choices_filters_by_org_and_workflow(tmp_path: Path) -> None:
+    _write_sample_log(tmp_path / "sessions" / "20260101_120000.jsonl")
+    _write_sample_log(
+        tmp_path / "sessions" / "20260201_120000.jsonl",
+        organization="broadcast_studio",
+        workflow="broadcast_news_digest",
+    )
+
+    assert len(session_dropdown_choices(tmp_path)) == 2
+    by_org = session_dropdown_choices(tmp_path, organization="solo")
+    assert [sid for _label, sid in by_org] == ["20260101_120000"]
+    by_wf = session_dropdown_choices(tmp_path, workflow="broadcast_news_digest")
+    assert [sid for _label, sid in by_wf] == ["20260201_120000"]
+    direct = session_dropdown_choices(tmp_path, workflow=DIRECT_WORKFLOW_LABEL)
+    assert [sid for _label, sid in direct] == ["20260101_120000"]
+    assert session_dropdown_choices(tmp_path, organization="solo", workflow="broadcast_news_digest") == []
+
+
+def test_session_filter_options_newest_first(tmp_path: Path) -> None:
+    _write_sample_log(tmp_path / "sessions" / "20260101_120000.jsonl")
+    _write_sample_log(
+        tmp_path / "sessions" / "20260201_120000.jsonl",
+        organization="broadcast_studio",
+        workflow="broadcast_news_digest",
+    )
+
+    organizations, workflows = session_filter_options(tmp_path)
+    assert organizations == ["broadcast_studio", "solo"]
+    assert workflows == ["broadcast_news_digest", DIRECT_WORKFLOW_LABEL]
+
+    # ファセット: 組織を指定するとワークフロー側が、ワークフローを指定すると組織側が絞られる
+    organizations, workflows = session_filter_options(tmp_path, organization="solo")
+    assert organizations == ["broadcast_studio", "solo"]
+    assert workflows == [DIRECT_WORKFLOW_LABEL]
+
+    organizations, workflows = session_filter_options(tmp_path, workflow="broadcast_news_digest")
+    assert organizations == ["broadcast_studio"]
+    assert workflows == ["broadcast_news_digest", DIRECT_WORKFLOW_LABEL]
+
+    organizations, workflows = session_filter_options(
+        tmp_path, organization="solo", workflow=DIRECT_WORKFLOW_LABEL
+    )
+    assert organizations == ["solo"]
+    assert workflows == [DIRECT_WORKFLOW_LABEL]
 
 
 def test_summarize_session_label(tmp_path: Path) -> None:

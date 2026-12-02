@@ -441,6 +441,8 @@ def scene_session(d: Demo, args) -> None:
     d.wait(1.0)
     page.get_by_role("button", name="一覧更新").first.click()
     d.wait(1.5)
+    d.caption("セッション一覧は、組織とワークフローで絞り込めます", 2.5)
+    d.wait(2.0)
 
     d.caption("レポートには、参加人材・使ったモデル・音声・費用がまとまります", 3.0)
     d.wait(2.0)

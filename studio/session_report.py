@@ -144,8 +144,41 @@ def list_sessions(root: Path) -> list[SessionSummary]:
     return sorted(summaries, key=lambda item: item.session_id, reverse=True)
 
 
-def session_dropdown_choices(root: Path) -> list[tuple[str, str]]:
-    return [(item.label, item.session_id) for item in list_sessions(root)]
+def session_dropdown_choices(
+    root: Path,
+    *,
+    organization: str = "",
+    workflow: str = "",
+) -> list[tuple[str, str]]:
+    """組織・ワークフロー（表示名。直接送信は DIRECT_WORKFLOW_LABEL）で絞り込んだ選択肢。空文字は絞り込みなし。"""
+    summaries = list_sessions(root)
+    if organization:
+        summaries = [item for item in summaries if item.organization == organization]
+    if workflow:
+        summaries = [item for item in summaries if _workflow_label(item.workflow) == workflow]
+    return [(item.label, item.session_id) for item in summaries]
+
+
+def session_filter_options(
+    root: Path, *, organization: str = "", workflow: str = ""
+) -> tuple[list[str], list[str]]:
+    """一覧に現れる組織とワークフロー（直接送信を含む）の選択肢。新しいセッションの順。
+
+    互いに相手の選択で絞る（ファセット）: organization を指定するとワークフロー側を、
+    workflow を指定すると組織側を、その選択に現れるものだけに絞る。どちらが先でもよい。
+    """
+    summaries = list_sessions(root)
+    organizations = list(dict.fromkeys(
+        item.organization
+        for item in summaries
+        if item.organization and (not workflow or _workflow_label(item.workflow) == workflow)
+    ))
+    workflows = list(dict.fromkeys(
+        _workflow_label(item.workflow)
+        for item in summaries
+        if not organization or item.organization == organization
+    ))
+    return organizations, workflows
 
 
 def _workflow_label(workflow: str | None) -> str:

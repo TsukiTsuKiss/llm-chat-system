@@ -15,6 +15,7 @@ from studio.session_report import (
     export_session_markdown,
     load_session_markdown,
     session_dropdown_choices,
+    session_filter_options,
 )
 from studio.user_context_update import (
     apply_context_draft,
@@ -92,6 +93,10 @@ def _flow_theme_key(label: str) -> FlowTheme:
     return "dark" if label == "ダーク" else "light"
 
 
+def _filter_choices(options: list[str]) -> list[tuple[str, str]]:
+    return [("すべて", "")] + [(item, item) for item in options]
+
+
 def _pending_label(surface: str, reading: str, review: bool, heard: str) -> str:
     before = f"{heard} → " if heard else "→ "
     return f"{surface}：{before}{reading}" + ("（要確認・承認まで未適用）" if review else "")
@@ -108,6 +113,7 @@ def _pending_choices(root: Path, session_id: str | None) -> list[tuple[str, str]
 
 def build_sessions_tab(root: Path, handles: SessionsHandles, _demo: gr.Blocks) -> None:
     initial_choices = session_dropdown_choices(root)
+    initial_orgs, initial_workflows = session_filter_options(root)
     initial_session_id = initial_choices[0][1] if initial_choices else None
     initial_flow_theme = _flow_theme_key(_DEFAULT_FLOW_THEME)
     initial_report = (
@@ -127,12 +133,29 @@ def build_sessions_tab(root: Path, handles: SessionsHandles, _demo: gr.Blocks) -
                 " **コンテキスト更新案 / コンテキスト採用** はユーザーコンテキスト（付録D.7）の承認式追記。"
             )
             with gr.Row():
+                # 絞り込みで choices が狭まった直後に、古い値の後続イベントが Gradio の
+                # 入力検証に弾かれるため、3つとも allow_custom_value=True にして
+                # サーバー側（on_refresh / refresh_session_list）で値を検証する
+                filter_org_dd = gr.Dropdown(
+                    label="組織で絞り込み",
+                    choices=_filter_choices(initial_orgs),
+                    value="",
+                    allow_custom_value=True,
+                    scale=1,
+                )
+                filter_wf_dd = gr.Dropdown(
+                    label="ワークフローで絞り込み",
+                    choices=_filter_choices(initial_workflows),
+                    value="",
+                    allow_custom_value=True,
+                    scale=1,
+                )
                 session_dd = gr.Dropdown(
                     label="セッション",
                     choices=initial_choices,
                     value=initial_session_id,
-                    allow_custom_value=False,
-                    scale=4,
+                    allow_custom_value=True,
+                    scale=3,
                 )
                 flow_theme_radio = gr.Radio(
                     choices=["ライト", "ダーク"],
@@ -178,8 +201,10 @@ def build_sessions_tab(root: Path, handles: SessionsHandles, _demo: gr.Blocks) -
     def _show_export(path: str) -> dict:
         return gr.update(value=path, visible=True)
 
-    def refresh_session_list(current: str | None) -> tuple[list[tuple[str, str]], str | None]:
-        choices = session_dropdown_choices(root)
+    def refresh_session_list(
+        current: str | None, org: str, workflow: str
+    ) -> tuple[list[tuple[str, str]], str | None]:
+        choices = session_dropdown_choices(root, organization=org or "", workflow=workflow or "")
         values = [session_id for _label, session_id in choices]
         value = current if current in values else (values[0] if values else None)
         return choices, value
@@ -197,10 +222,28 @@ def build_sessions_tab(root: Path, handles: SessionsHandles, _demo: gr.Blocks) -
             "",
         )
 
-    def on_refresh(current: str | None, theme_label: str):
-        choices, session_id = refresh_session_list(current)
+    def on_refresh(current: str | None, theme_label: str, org: str, workflow: str):
+        # 一覧とフィルタの選択肢を再計算する。組織とワークフローは互いに相手の選択で絞られる
+        # （どちらを先に選んでもよい）。選択肢から消えた値は「すべて」に戻す
+        org = org or ""
+        workflow = workflow or ""
+        organizations, workflows = session_filter_options(root, organization=org, workflow=workflow)
+        if org and org not in organizations:
+            org = ""
+            organizations, workflows = session_filter_options(root, workflow=workflow)
+        if workflow and workflow not in workflows:
+            workflow = ""
+            organizations, workflows = session_filter_options(root, organization=org)
+        choices, session_id = refresh_session_list(current, org, workflow)
         report, file_upd, _msg = on_session_select(session_id, theme_label)
-        return gr.update(choices=choices, value=session_id), report, file_upd, ""
+        return (
+            gr.update(choices=choices, value=session_id),
+            report,
+            file_upd,
+            "",
+            gr.update(choices=_filter_choices(organizations), value=org),
+            gr.update(choices=_filter_choices(workflows), value=workflow),
+        )
 
     def on_export(session_id: str | None, theme_label: str):
         if not session_id:
@@ -420,9 +463,16 @@ def build_sessions_tab(root: Path, handles: SessionsHandles, _demo: gr.Blocks) -
 
     refresh_btn.click(
         on_refresh,
-        inputs=[session_dd, flow_theme_radio],
-        outputs=[session_dd, report_md, export_file, session_msg],
+        inputs=[session_dd, flow_theme_radio, filter_org_dd, filter_wf_dd],
+        outputs=[session_dd, report_md, export_file, session_msg, filter_org_dd, filter_wf_dd],
     )
+    # .input はユーザー操作だけで発火する（on_refresh の値更新でループしない）
+    for filter_dd in (filter_org_dd, filter_wf_dd):
+        filter_dd.input(
+            on_refresh,
+            inputs=[session_dd, flow_theme_radio, filter_org_dd, filter_wf_dd],
+            outputs=[session_dd, report_md, export_file, session_msg, filter_org_dd, filter_wf_dd],
+        )
     session_dd.change(
         on_session_select,
         inputs=[session_dd, flow_theme_radio],
@@ -537,6 +587,6 @@ def build_sessions_tab(root: Path, handles: SessionsHandles, _demo: gr.Blocks) -
     # タブを開いたときに、起動後にできたセッションを一覧へ反映する
     sessions_tab.select(
         on_refresh,
-        inputs=[session_dd, flow_theme_radio],
-        outputs=[session_dd, report_md, export_file, session_msg],
+        inputs=[session_dd, flow_theme_radio, filter_org_dd, filter_wf_dd],
+        outputs=[session_dd, report_md, export_file, session_msg, filter_org_dd, filter_wf_dd],
     ).then(on_pending_refresh, inputs=[session_dd], outputs=[pending_cbg])
