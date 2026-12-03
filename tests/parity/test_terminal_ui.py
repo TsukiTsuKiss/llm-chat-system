@@ -26,6 +26,7 @@ from studio.terminal_ui import (
     cell_width,
     draw,
     initialize_heading_color,
+    initialize_name_colors,
     layout,
     wrap_cells,
 )
@@ -126,6 +127,69 @@ def test_terminal_layout_respects_cells_and_ime_reserved_row(
     assert colored == (expected if use_color else set())
     assert wrap_cells("あいうえお", 4) == ["あい", "うえ", "お"]
     assert "\x1b" not in "".join(wrap_cells("文\x1b[31m", 79))
+
+
+def test_terminal_speaker_names_colored_on_first_line_only(monkeypatch):
+    import curses
+
+    class Screen:
+        def __init__(self):
+            self.attributes = []
+
+        def move(self, y, x):
+            pass
+
+        def clrtoeol(self):
+            pass
+
+        def addstr(self, y, x, text, attr=0):
+            self.attributes.append((text, attr))
+
+        def noutrefresh(self):
+            pass
+
+    monkeypatch.setattr("studio.terminal_ui.curses.doupdate", lambda: None)
+    monkeypatch.setattr("studio.terminal_ui.curses.termattrs", lambda: curses.A_BOLD)
+    colors = (0x100, 0x200)
+    model = TerminalModel()
+    model.add("あなた", "質問です")
+    model.add("ソロBot", "長い回答の文章。" * 40)  # 複数行に折り返される
+    model.add("計測", "1.0 s")
+    model.add("三人目", "別の話者")
+    # 読み上げ欄あり（voice=True）でも色が付くこと（合成表示の変数と衝突しない）
+    for voice in (False, True):
+        screen = Screen()
+        draw(screen, model, layout(30, 80, voice, 1), "", 0, 0, colors)
+        painted = [(text, attr) for text, attr in screen.attributes if attr & (colors[0] | colors[1])]
+        # 初出順に色が付き、3人目は循環して1色目。各メッセージの先頭行の名前だけが対象
+        assert painted == [
+            ("あなた:", colors[0] | curses.A_BOLD),
+            ("ソロBot:", colors[1] | curses.A_BOLD),
+            ("三人目:", colors[0] | curses.A_BOLD),
+        ], f"voice={voice}"
+        assert "計測" not in {text.rstrip(":") for text, _attr in painted}
+
+
+@pytest.mark.parametrize("mode", ["color", "limited", "monochrome"])
+def test_terminal_name_colors_disable_on_unsupported_terminals(monkeypatch, mode):
+    import curses
+
+    pairs = []
+    monkeypatch.setattr(curses, "has_colors", lambda: mode != "monochrome")
+    monkeypatch.setattr(curses, "start_color", lambda: None)
+    monkeypatch.setattr(curses, "COLORS", 8, raising=False)
+    monkeypatch.setattr(curses, "COLOR_PAIRS", 4 if mode == "limited" else 64, raising=False)
+    monkeypatch.setattr(curses, "use_default_colors", lambda: None)
+    monkeypatch.setattr(curses, "init_pair", lambda pair, fg, bg: pairs.append((pair, fg, bg)))
+    monkeypatch.setattr(curses, "color_pair", lambda pair: pair << 8)
+    attrs = initialize_name_colors()
+    if mode == "color":
+        assert len(attrs) == 6
+        assert [p for p, _fg, _bg in pairs] == [2, 3, 4, 5, 6, 7]
+        assert all(bg == -1 for _p, _fg, bg in pairs)
+    else:
+        assert attrs == ()
+        assert not pairs
 
 
 @pytest.mark.parametrize("mode", ["color", "monochrome", "limited", "error"])

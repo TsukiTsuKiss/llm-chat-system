@@ -20,6 +20,9 @@ from studio.voice import VoiceProgress, VoiceReader
 HISTORY_CHARS = 100_000
 UIEvent = EngineEvent | VoiceProgress
 
+# 色を付けない進行用ラベル（話者名を引き立てる）
+SYSTEM_NAMES = frozenset({"セッション", "計測", "通知", "エラー", "確認", "終了"})
+
 
 class TerminalSessionError(RuntimeError):
     pass
@@ -87,8 +90,11 @@ class TerminalModel:
         self.stopped = False
         self.follow = True
         self.top = 0
+        self.speaker_order: dict[str, int] = {}
 
     def add(self, name: str, text: str) -> Message:
+        if name not in SYSTEM_NAMES and name not in self.speaker_order:
+            self.speaker_order[name] = len(self.speaker_order)
         message = Message(name, text)
         self.messages.append(message)
         self.trim()
@@ -308,11 +314,41 @@ def initialize_heading_color(model: TerminalModel) -> int:
         return 0
 
 
+# 話者名に初出順で割り当てる色（色ペア 2〜 を使う。1 は見出し）
+NAME_COLOR_SOURCES = (
+    curses.COLOR_YELLOW,
+    curses.COLOR_GREEN,
+    curses.COLOR_MAGENTA,
+    curses.COLOR_BLUE,
+    curses.COLOR_RED,
+    curses.COLOR_WHITE,
+)
+
+
+def initialize_name_colors() -> tuple[int, ...]:
+    """話者名用の色属性。使えない端末では空（名前は従来どおり無装飾）。"""
+    if not curses.has_colors():
+        return ()
+    try:
+        curses.start_color()
+        if curses.COLORS < 8 or curses.COLOR_PAIRS < 2 + len(NAME_COLOR_SOURCES):
+            return ()
+        curses.use_default_colors()
+        attrs = []
+        for index, color in enumerate(NAME_COLOR_SOURCES):
+            curses.init_pair(2 + index, color, -1)
+            attrs.append(curses.color_pair(2 + index))
+        return tuple(attrs)
+    except curses.error:
+        return ()  # 見出し側で通知済みのため黙って無効化する
+
+
 def draw(
     screen: curses.window, model: TerminalModel, size: Layout, text: str, cursor: int,
-    heading_color: int = 0,
+    heading_color: int = 0, name_colors: tuple[int, ...] = (),
 ) -> None:
     headings: dict[int, str] = {}
+    names: dict[int, tuple[str, int]] = {}
     if size.height < 10 or size.width < 39:
         lines = ["端末を広げてください（推奨 80桁 x 20行）", "/quit または Ctrl-Q で終了"]
         cursor_y, cursor_x = 0, 0
@@ -323,6 +359,18 @@ def draw(
         lines = [title, "[会話]" + ("" if model.follow else " 過去を閲覧中 / End で追従")]
         headings[1] = "[会話]"
         conversation = model.visible(size.width, size.conversation_height)
+        if name_colors:
+            # 各メッセージ先頭行の「名前:」を初出順の色で上書きする
+            first_lines: dict[int, str] = {}
+            index = 0
+            for message in model.messages:
+                first_lines[index] = message.name
+                index += len(message.lines(size.width))
+            for offset in range(len(conversation)):
+                name = first_lines.get(model.top + offset)
+                if name in model.speaker_order:
+                    attr = name_colors[model.speaker_order[name] % len(name_colors)]
+                    names[len(lines) + offset] = (f"{name}:", attr)
         lines += conversation + [""] * (size.conversation_height - len(conversation))
         if size.voice_height:
             headings[len(lines)] = "[読み上げ]"
@@ -331,8 +379,8 @@ def draw(
             lines += spoken + [""] * (2 - len(spoken))
         lines.append("回答: " + (" / ".join(model.generating.values()) or ("処理中" if model.busy else "待機")))
         if size.voice_height:
-            names = list(dict.fromkeys(model.synthesizing.values()))
-            synth = " / ".join(names) or "待機"
+            synth_names = list(dict.fromkeys(model.synthesizing.values()))
+            synth = " / ".join(synth_names) or "待機"
             lines.append(f"合成: {synth} ({len(model.synthesizing)}台) | 再生: {model.playing or '待機'}")
         input_heading = "[" + model.prompt + "]"
         headings[len(lines)] = input_heading
@@ -343,6 +391,7 @@ def draw(
         lines.append(wrap_cells("> " + text[start:], size.width)[0])
         cursor_y, cursor_x = len(lines) - 1, 2 + cell_width(text[start:cursor])
     heading_attr = heading_color | (curses.termattrs() & curses.A_BOLD)
+    bold = curses.termattrs() & curses.A_BOLD
     for y in range(size.height):
         screen.move(y, 0)
         screen.clrtoeol()
@@ -350,6 +399,9 @@ def draw(
             screen.addstr(y, 0, wrap_cells(lines[y], size.width)[0])
             if heading_attr and y in headings:
                 screen.addstr(y, 0, wrap_cells(headings[y], size.width)[0], heading_attr)
+            if y in names:
+                prefix, attr = names[y]
+                screen.addstr(y, 0, wrap_cells(prefix, size.width)[0], attr | bold)
     if size.height:
         screen.move(min(cursor_y, size.height - 1), min(cursor_x, size.width - 1))
     screen.noutrefresh()
@@ -362,6 +414,7 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
     screen.timeout(100)
     model = TerminalModel()
     heading_color = initialize_heading_color(model)
+    name_colors = initialize_name_colors()
     session = TerminalSession(ctx, args)
     output = OutputToEvents(session.events.put)
     text, cursor = "", 0
@@ -381,7 +434,7 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                     dirty = True
                 current_size = layout(*screen.getmaxyx(), voice, args.reserve_lines)
                 if dirty or current_size != previous_size:
-                    draw(screen, model, current_size, text, cursor, heading_color)
+                    draw(screen, model, current_size, text, cursor, heading_color, name_colors)
                     dirty, previous_size = False, current_size
                 try:
                     key = screen.get_wch()
