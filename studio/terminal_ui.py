@@ -30,7 +30,7 @@ SYSTEM_NAMES = frozenset({"セッション", "計測", "通知", "エラー", "�
 COMMAND_HELP = (
     "コマンド一覧\n"
     "/help: この一覧\n"
-    "F2 / /select: 組織・ワークフロー切替\n"
+    "F2 / F3 / /select: 組織・ワークフロー切替\n"
     "/cancel-switch: 切替予約を取り消す\n"
     "/call [組織ID ワークフローID]: 呼び出し\n"
     "/jump [組織ID ワークフローID]: 移動\n"
@@ -38,7 +38,7 @@ COMMAND_HELP = (
     "  引き継ぐ文脈とトピックを選び、確認して実行\n"
     "/return: 呼び出し元に戻る\n"
     "/quit / Ctrl-Q: 終了\n"
-    "PgUp / PgDn: 履歴、End: 最新へ"
+    "PgUp / PgDn、Ctrl-P / Ctrl-N: 履歴、End: 最新へ"
 )
 
 
@@ -486,7 +486,7 @@ def draw(
         lines = ["端末を広げてください（推奨 80桁 x 20行）", "/quit または Ctrl-Q で終了"]
         cursor_y, cursor_x = 0, 0
     else:
-        title = "MultiRoleStudioCLI | F2 / /select 切替 | PgUp/PgDn 履歴 | Ctrl-Q 終了"
+        title = "MultiRoleStudioCLI | F2/F3 /select 切替 | PgUp/PgDn Ctrl-P/N | Ctrl-Q 終了"
         if model.closing:
             title = ("切替準備中" if switch_stopping else "終了準備中") + "（応答・音声再生の終了を待っています）"
         current = f" {ctx.org_id} / {ctx.workflow_id or '直接送信'}" if ctx else ""
@@ -585,7 +585,7 @@ def draw_call_form(screen: curses.window, form: CallForm, size: Layout) -> None:
     else:
         header = [
             f"[受け渡す会話・質問を確認: {form.ctx.org_id} / {form.ctx.workflow_id or '直接送信'}]",
-            "Enter: 呼び出し  Esc: 取り消し  上下/PgUp/PgDn: 内容を確認",
+            "Enter: 呼び出し  Esc: 取消  上下/PgUp/PgDn/Ctrl-P/N: 内容を確認",
         ]
         models = ", ".join(
             f"{talent}: {entry.get('assistant', '')}/{entry.get('model', '')}"
@@ -780,6 +780,10 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                     continue
                 except KeyboardInterrupt:
                     key = "\x11"
+                if key == "\x10":
+                    key = curses.KEY_PPAGE
+                elif key == "\x0e":
+                    key = curses.KEY_NPAGE
                 dirty = True
                 if key in ("\x11", "\x03"):
                     pending_context = None
@@ -860,7 +864,7 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                     call_form = None
                     model.prompt = "入力 /quit 終了"
                     text, cursor = "", 0
-                elif key == curses.KEY_F2 and not model.closing and call_form is None:
+                elif key in (curses.KEY_F2, curses.KEY_F3) and not model.closing and call_form is None:
                     if stack:
                         model.add("通知", "call 中は /return で戻ってから切り替えてください")
                     elif pending_context is not None:

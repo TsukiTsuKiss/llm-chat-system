@@ -85,6 +85,76 @@ def test_terminal_scroll_does_not_jump_when_generation_or_playback_changes():
     assert sum(m.text == "生成された文" for m in model.messages) == 1
 
 
+def test_terminal_control_keys_page_through_history(studio_root: Path, monkeypatch):
+    import curses
+    import studio.terminal_ui as terminal_ui
+
+    keys: queue.Queue[str] = queue.Queue()
+    snapshots: queue.Queue[tuple[int, bool, bool]] = queue.Queue()
+    errors: list[BaseException] = []
+
+    class Screen:
+        def keypad(self, _enabled):
+            pass
+
+        def timeout(self, _milliseconds):
+            pass
+
+        def getmaxyx(self):
+            return 12, 40
+
+        def get_wch(self):
+            try:
+                return keys.get(timeout=0.02)
+            except queue.Empty:
+                raise curses.error()
+
+    def capture_draw(_screen, model, *_args):
+        snapshots.put((model.top, model.follow, any("コマンド一覧" in msg.text for msg in model.messages)))
+
+    monkeypatch.setattr(curses, "raw", lambda: None)
+    monkeypatch.setattr(terminal_ui, "initialize_heading_color", lambda _model: 0)
+    monkeypatch.setattr(terminal_ui, "initialize_name_colors", lambda: ())
+    monkeypatch.setattr(terminal_ui, "draw", capture_draw)
+    args = argparse.Namespace(
+        voice=False, voicevox_url=None, stream=False, no_user_context=True,
+        no_user_context_rag=True, web_search=False, mapping=None, reserve_lines=1,
+    )
+
+    def run():
+        try:
+            terminal_ui.run_terminal(Screen(), load_session_context("solo", studio_root), args)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def wait_for(predicate):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                snapshot = snapshots.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if predicate(snapshot):
+                return
+        pytest.fail("期待したスクロール状態になりませんでした")
+
+    controller = threading.Thread(target=run)
+    controller.start()
+    try:
+        for key in "/help\n":
+            keys.put(key)
+        wait_for(lambda state: state == (0, False, True))
+        keys.put("\x0e")
+        wait_for(lambda state: state[0] > 0 and state[2])
+        keys.put("\x10")
+        wait_for(lambda state: state == (0, False, True))
+    finally:
+        keys.put("\x11")
+        controller.join(timeout=10)
+    assert not controller.is_alive()
+    assert not errors
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_terminal_separates_completed_answer_from_next_speaker(stream):
     model = TerminalModel()
@@ -580,7 +650,7 @@ def test_terminal_worker_surfaces_voice_drain_failure_without_waiting(studio_roo
     assert any(event.type == "ui_error" and "音声ワーカー停止" in event.payload["text"] for event in events)
 
 
-@pytest.mark.parametrize("operation", ["switch", "jump"])
+@pytest.mark.parametrize("operation", ["switch", "switch_f3", "jump"])
 def test_terminal_switch_starts_new_session_only_after_audio_closes(studio_root: Path, monkeypatch, operation: str):
     import curses
     import studio.terminal_ui as terminal_ui
@@ -665,11 +735,11 @@ def test_terminal_switch_starts_new_session_only_after_audio_closes(studio_root:
         for key in "test\n":
             keys.put(key)
         assert turn_done.wait(timeout=10)
-        transition = (
-            (curses.KEY_F2, curses.KEY_DOWN, "\n", "\n")
-            if operation == "switch"
-            else tuple("/jump z_other -\n\n話題\n\n")
-        )
+        if operation in ("switch", "switch_f3"):
+            key = curses.KEY_F2 if operation == "switch" else curses.KEY_F3
+            transition = (key, curses.KEY_DOWN, "\n", "\n")
+        else:
+            transition = tuple("/jump z_other -\n\n話題\n\n")
         for key in transition:
             keys.put(key)
         assert closing_audio.wait(timeout=10)
@@ -684,6 +754,48 @@ def test_terminal_switch_starts_new_session_only_after_audio_closes(studio_root:
         controller.join(timeout=10)
     assert not controller.is_alive()
     assert not errors
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pseudo-terminal required")
+def test_terminal_linux_f3_opens_selector(studio_root: Path):
+    import fcntl
+    import termios
+
+    master, slave = os.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    process = subprocess.Popen(
+        [sys.executable, str(Path(__file__).parents[2] / "MultiRoleStudioCLI.py"), "--root", str(studio_root)],
+        stdin=slave, stdout=slave, stderr=slave,
+        env={**os.environ, "TERM": "linux", "LC_ALL": "C.UTF-8"}, close_fds=True,
+    )
+    os.close(slave)
+    captured = bytearray()
+
+    def wait_for(text: str, start: int = 0):
+        deadline = time.monotonic() + 20
+        while text.encode() not in captured[start:] and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                try:
+                    captured.extend(os.read(master, 65536))
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    break
+        assert text.encode() in captured[start:], captured.decode(errors="replace")[-4000:]
+
+    try:
+        wait_for("MultiRoleStudioCLI")
+        start = len(captured)
+        os.write(master, b"\x1b[[C")
+        wait_for("組織を選択", start)
+        os.write(master, b"\x11")
+        process.wait(timeout=20)
+        assert process.returncode == 0
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=10)
+        os.close(master)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX pseudo-terminal required")

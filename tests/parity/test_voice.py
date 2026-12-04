@@ -20,6 +20,23 @@ def test_clean_for_speech_strips_markdown():
     assert clean_for_speech(text) == "今日の日付\n記事 です。\n次の項目"
 
 
+def test_clean_for_speech_skips_only_search_citation_markers():
+    text = "記事です【1†L16-L24】【2✝L7】。別の記事【12†L3-L4】。\n【重要】 【1†補足】 [1]"
+    assert clean_for_speech(text) == "記事です。別の記事。\n【重要】 【1†補足】 [1]"
+
+
+def test_voice_reader_does_not_read_citation_or_modify_event(tmp_path: Path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(voice, "synthesize", lambda text, *_args: calls.append(text) or _wav(b"\x01\x00"))
+    reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=False)
+    reader.handle(EngineEvent("session_start", {"session_id": "citation"}))
+    event = EngineEvent("step_done", {"talent_id": "a", "text": "記事です【1†L16-L24】。"})
+    reader.handle(event)
+    reader.close()
+    assert calls == ["記事です。"]
+    assert event.payload["text"] == "記事です【1†L16-L24】。"
+
+
 def test_load_voice_mapping_falls_back_to_example(tmp_path: Path):
     org = tmp_path / "organizations" / "demo"
     org.mkdir(parents=True)

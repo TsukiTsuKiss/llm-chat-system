@@ -78,6 +78,7 @@ USER_VOICE_LABEL = "あなた"
 DEFAULT_USER_SPEAKER = 8
 
 _MD_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_SEARCH_CITATION = re.compile(r"【\d+\s*[†✝]\s*L\d+(?:\s*[-–—]\s*L\d+)?】")
 # ``` で囲まれたコード（閉じ忘れは末尾まで）は長くて読み上げが終わらないので読まない
 _CODE_BLOCK = re.compile(r"```.*?(?:```|\Z)", re.DOTALL)
 _URL = re.compile(r"https?://\S+")
@@ -102,6 +103,7 @@ _BACKSTAGE = re.compile(
 def clean_for_speech(text: str, *, strip_backstage: bool = True) -> str:
     text = _ODD_HYPHENS.sub("-", _ODD_SPACES.sub(" ", text))
     text = _CODE_BLOCK.sub("", text)
+    text = _SEARCH_CITATION.sub("", text)
     text = _MD_MARKS.sub("", text)
     if strip_backstage:
         text = _BACKSTAGE.sub("", text)
