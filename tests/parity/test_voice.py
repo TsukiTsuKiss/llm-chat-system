@@ -100,6 +100,123 @@ def test_voice_progress_reports_chunk_only_when_playback_starts(tmp_path: Path, 
     assert len([event for event in progress if event.kind == "synth_stop"]) == 2
 
 
+def test_drain_waits_for_synthesis_and_playback_and_keeps_session(tmp_path: Path, monkeypatch):
+    import threading
+
+    synthesizing, release_synth = threading.Event(), threading.Event()
+    playing, release_play = threading.Event(), threading.Event()
+    drained = threading.Event()
+    monkeypatch.setattr(voice, "_find_player", lambda: ["fake-player"])
+
+    def synthesize(*_args):
+        synthesizing.set()
+        assert release_synth.wait(timeout=5)
+        return _wav(b"\x01\x00")
+
+    def play(_self, _wav):
+        playing.set()
+        assert release_play.wait(timeout=5)
+        return True
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    monkeypatch.setattr(VoiceReader, "_play_one", play)
+    reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=True)
+    reader.handle(EngineEvent("session_start", {"session_id": "drain"}))
+    reader.handle(EngineEvent("turn_start", {"turn": 1}))
+    reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": "first"}))
+    waiter = threading.Thread(target=lambda: (reader.drain(), drained.set()))
+    try:
+        assert synthesizing.wait(timeout=5)
+        waiter.start()
+        assert not drained.wait(timeout=0.1)
+        release_synth.set()
+        assert playing.wait(timeout=5)
+        assert not drained.wait(timeout=0.1)
+        release_play.set()
+        assert drained.wait(timeout=5)
+        reader.handle(EngineEvent("turn_start", {"turn": 2}))
+        reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": "second"}))
+        reader.drain()
+    finally:
+        release_synth.set()
+        release_play.set()
+        if waiter.ident is not None:
+            waiter.join(timeout=5)
+        reader.close()
+    audio = tmp_path / "sessions" / "audio" / "drain"
+    assert (audio / "01_a.wav").exists() and (audio / "02_a.wav").exists()
+    events = [json.loads(line) for line in (audio / "timeline.jsonl").read_text().splitlines()]
+    assert [event["turn"] for event in events if event["kind"] == "turn_start"] == [1, 2]
+    assert sum(event["kind"] == "end" for event in events) == 1
+
+
+def test_cancel_stops_active_player_and_skips_queued_audio(tmp_path: Path, monkeypatch):
+    import sys
+    import threading
+    import time
+
+    started = threading.Event()
+    progress = []
+    monkeypatch.setattr(voice, "_find_player", lambda: [sys.executable, "-c", "import time; time.sleep(30)"])
+    monkeypatch.setattr(voice, "synthesize", lambda *_args: _wav(b"\x01\x00"))
+    reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=True)
+    original = reader._register_player
+
+    def register(process):
+        original(process)
+        started.set()
+
+    monkeypatch.setattr(reader, "_register_player", register)
+    reader.on_progress = progress.append
+    closed = False
+    try:
+        reader.handle(EngineEvent("session_start", {"session_id": "cancel"}))
+        reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": "first"}))
+        reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": "second"}))
+        assert started.wait(timeout=5)
+        process = reader._player_process
+        assert process is not None and process.poll() is None
+        before = time.monotonic()
+        reader.cancel()
+        reader.close()
+        closed = True
+        assert time.monotonic() - before < 5
+        assert process.poll() is not None
+        assert len([event for event in progress if event.kind == "play_start"]) == 1
+    finally:
+        reader.cancel()
+        if not closed:
+            reader.close()
+
+
+def test_cancel_does_not_wait_for_inflight_synthesis_or_write_after_end(tmp_path: Path, monkeypatch):
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+
+    def synthesize(*_args):
+        started.set()
+        assert release.wait(timeout=5)
+        return _wav(b"\x01\x00")
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=False)
+    try:
+        reader.handle(EngineEvent("session_start", {"session_id": "cancel-synth"}))
+        reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": "first"}))
+        assert started.wait(timeout=5)
+        reader.cancel()
+        reader.close(wait=False)
+        timeline = tmp_path / "sessions" / "audio" / "cancel-synth" / "timeline.jsonl"
+        assert json.loads(timeline.read_text().splitlines()[-1])["kind"] == "end"
+    finally:
+        release.set()
+        for worker in reader._workers:
+            worker.join(timeout=5)
+    assert all(not worker.is_alive() for worker in reader._workers)
+    assert json.loads(timeline.read_text().splitlines()[-1])["kind"] == "end"
+
+
 def test_voice_records_turns_and_speaker_chunks(tmp_path: Path, monkeypatch):
     from studio.session_report import read_jsonl
 

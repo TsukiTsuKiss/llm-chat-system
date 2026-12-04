@@ -18,7 +18,9 @@ from studio.assistants import MockAssistant
 from studio.bindings import DIRECT_SLOT
 from studio.display import format_session_end_lines, format_step_metrics_line, SPEAKER_EMOJIS
 from studio.engine import EngineEvent, SessionEngine
-from studio.loader import SessionContext, load_session_context, read_attachment_files
+from studio.loader import (
+    SessionContext, list_organizations, list_workflows, load_session_context, read_attachment_files,
+)
 from studio.rag_ui import last_injection_markdown
 from studio.validation import StudioValidationError
 from studio.voice import (
@@ -54,24 +56,6 @@ VOICE_SWITCH_PATTERN = re.compile(
     r"(?:音声設定|読み上げ設定|読み上げ|音声)\s*(?:[:：=]\s*)?(on|off|オン|オフ|有効|無効|1|0)(?=\s|$)",
     re.IGNORECASE,
 )
-
-
-def list_organizations(root: Path) -> list[str]:
-    org_dir = root / "organizations"
-    if not org_dir.is_dir():
-        return []
-    return sorted(
-        name.name
-        for name in org_dir.iterdir()
-        if name.is_dir() and (name / "config.json").is_file()
-    )
-
-
-def list_workflows(root: Path) -> list[str]:
-    wf_dir = root / "workflows"
-    if not wf_dir.is_dir():
-        return []
-    return sorted(path.stem for path in wf_dir.glob("*.json"))
 
 
 def workflow_dropdown_choices(root: Path) -> list[tuple[str, str]]:

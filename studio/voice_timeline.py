@@ -32,6 +32,7 @@ class TimelineRecorder:
         self._buffer: list[str] = []
         self._active = False
         self._first_write = True
+        self._closed = False
 
     @property
     def session_id(self) -> str | None:
@@ -51,13 +52,14 @@ class TimelineRecorder:
             self._buffer.clear()
             self._active = False
             self._first_write = True
+            self._closed = False
 
     def now(self) -> float:
         return time.monotonic() - self._t0
 
     def add(self, kind: str, *, t: float | None = None, **fields: Any) -> None:
         with self._lock:
-            if self._out_dir is None:
+            if self._out_dir is None or self._closed:
                 return
             stamp = time.monotonic() - self._t0 if t is None else t
             self._buffer.append(json.dumps({"kind": kind, "t": round(stamp, 3), **fields}, ensure_ascii=False))
@@ -65,6 +67,16 @@ class TimelineRecorder:
                 self._active = True
             if self._active:
                 self._flush_locked()
+
+    def finish(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            if self._out_dir is not None:
+                self._buffer.append(json.dumps({"kind": "end", "t": round(time.monotonic() - self._t0, 3)}))
+                if self._active:
+                    self._flush_locked()
+            self._closed = True
 
     def _flush_locked(self) -> None:
         assert self._out_dir is not None

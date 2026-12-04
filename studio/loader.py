@@ -62,6 +62,24 @@ class StudioPaths:
         return self.root / "sessions"
 
 
+def list_organizations(root: Path) -> list[str]:
+    org_dir = root / "organizations"
+    if not org_dir.is_dir():
+        return []
+    return sorted(
+        name.name
+        for name in org_dir.iterdir()
+        if name.is_dir() and (name / "config.json").is_file()
+    )
+
+
+def list_workflows(root: Path) -> list[str]:
+    wf_dir = root / "workflows"
+    if not wf_dir.is_dir():
+        return []
+    return sorted(path.stem for path in wf_dir.glob("*.json"))
+
+
 def load_ai_assistants(root: Path, report: ValidationReport) -> dict[str, dict[str, Any]]:
     path = root / AI_ASSISTANTS_FILE
     if not path.exists():

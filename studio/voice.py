@@ -51,11 +51,18 @@ def _find_player() -> list[str] | None:
     return None
 
 
-def _play_with_command(player: list[str], wav: bytes) -> None:
+def _play_with_command(
+    player: list[str], wav: bytes, on_start: Callable[[subprocess.Popen[bytes]], None],
+) -> None:
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
         tmp.write(wav)
     try:
-        subprocess.run([*player, tmp.name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        with subprocess.Popen(
+            [*player, tmp.name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ) as process:
+            on_start(process)
+            if process.wait():
+                raise subprocess.CalledProcessError(process.returncode, process.args)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
 
@@ -687,6 +694,11 @@ class VoiceProgress:
     engine: str = ""
 
 
+@dataclass(frozen=True)
+class _VoiceBarrier:
+    done: threading.Event
+
+
 class VoiceReader:
     """step_done イベントを順に音声化し、wav を保存する。play=True でサーバー側スピーカーも鳴らす。
 
@@ -734,16 +746,19 @@ class VoiceReader:
         self._count = 0
         self._turn: int | None = None
         self._failed = False
+        self._cancelled = threading.Event()
+        self._player_lock = threading.Lock()
+        self._player_process: subprocess.Popen[bytes] | None = None
         # 回答・合成・再生の時刻の記録（replay.html の元データ）
         self.timeline = TimelineRecorder()
         # on_utterance へ渡す前に呼び出し側が取り出す、保存先 wav ごとのタグ
         self.tags: dict[Path, Any] = {}
         self._actions: dict[str, str] = {}
         self._slots: dict[str, str] = {}
-        self._queue: queue.Queue[tuple[Path, str, dict[str, Any]] | None] = queue.Queue()
-        self._pending: queue.Queue[tuple[Path, list[Future[bytes | None]], list[str]] | None] = queue.Queue()
+        self._queue: queue.Queue[tuple[Path, str, dict[str, Any]] | _VoiceBarrier | None] = queue.Queue()
+        self._pending: queue.Queue[tuple[Path, list[Future[bytes | None]], list[str]] | _VoiceBarrier | None] = queue.Queue()
         self._tasks: queue.Queue[tuple[str, dict[str, Any], Future[bytes | None], str] | None] = queue.Queue()
-        self._playback: queue.Queue[tuple[bytes, str, str, int, float] | None] = queue.Queue()
+        self._playback: queue.Queue[tuple[bytes, str, str, int, float] | _VoiceBarrier | None] = queue.Queue()
         self._engine_workers = [
             threading.Thread(target=self._engine_loop, daemon=True) for _ in range(len(urls) + len(self._removed))
         ]
@@ -820,10 +835,57 @@ class VoiceReader:
         if wait:
             for worker in self._workers:
                 worker.join()
-        self.timeline.add("end")
+        if self._cancelled.is_set():
+            self.timeline.finish()
+        else:
+            self.timeline.add("end")
+
+    def cancel(self) -> None:
+        """Stop queued speech and terminate this reader's active player."""
+        self._cancelled.set()
+        self._failed = True
+        self.on_progress = None
+        with self._player_lock:
+            process = self._player_process
+        if process is not None:
+            self._stop_player(process)
+
+    @staticmethod
+    def _stop_player(process: subprocess.Popen[bytes]) -> None:
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                return
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            process.wait()
+
+    def _register_player(self, process: subprocess.Popen[bytes]) -> None:
+        with self._player_lock:
+            self._player_process = process
+            cancelled = self._cancelled.is_set()
+        if cancelled:
+            self._stop_player(process)
+
+    def drain(self) -> None:
+        """Wait for queued synthesis and playback without ending the session."""
+        barrier = _VoiceBarrier(threading.Event())
+        self._queue.put(barrier)
+        while not barrier.done.wait(timeout=0.1):
+            if not all(worker.is_alive() for worker in self._workers):
+                raise RuntimeError("音声ワーカーが停止したため、読み上げの完了を確認できません")
 
     def _dispatch_loop(self) -> None:
         while (job := self._queue.get()) is not None:
+            if isinstance(job, _VoiceBarrier):
+                self._pending.put(job)
+                continue
             if self._failed:
                 continue
             path, text, entry = job
@@ -838,12 +900,17 @@ class VoiceReader:
 
     def _collect_loop(self) -> None:
         while (job := self._pending.get()) is not None:
+            if isinstance(job, _VoiceBarrier):
+                self._playback.put(job)
+                continue
             path, futures, chunks = job
             wavs: list[bytes] = []
             # 区切りごとの [文字数, 秒数]。再生側が、読んでいる位置を推定するのに使う
             parts: list[list[float]] = []
             offset = 0.0
             for index, (future, chunk) in enumerate(zip(futures, chunks), 1):
+                if self._failed:
+                    break
                 wav = future.result()
                 if self._failed:
                     break
@@ -852,7 +919,7 @@ class VoiceReader:
                 wavs.append(wav)
                 duration = _bytes_duration(wav)
                 parts.append([len(chunk), duration])
-                if self._play:
+                if self._play and not self._cancelled.is_set():
                     self._playback.put((wav, path.name, chunk, index, offset))
                 offset += duration
             if wavs:
@@ -892,12 +959,18 @@ class VoiceReader:
                 finally:
                     self._notify_progress("synth_stop", file, engine=url)
             except urllib.error.HTTPError as exc:
+                if self._cancelled.is_set():
+                    self._set_busy(url, False)
+                    return None
                 self._log_synth(began, url, file, len(chunk), failed=True)
                 self._set_busy(url, False)
                 self._idle_engines.put(url)
                 print(f"[voice] 合成に失敗したため一部を飛ばします: {exc}", file=sys.stderr)
                 return None
             except OSError as exc:
+                if self._cancelled.is_set():
+                    self._set_busy(url, False)
+                    return None
                 self._log_synth(began, url, file, len(chunk), failed=True)
                 self._set_busy(url, False)
                 if self._monitor is not None:
@@ -912,6 +985,9 @@ class VoiceReader:
                     return None
                 print(f"[voice] {url} に接続できないため、この ENGINE を外して続けます: {exc}", file=sys.stderr)
                 continue
+            if self._cancelled.is_set():
+                self._set_busy(url, False)
+                return None
             self._log_synth(began, url, file, len(chunk))
             self._set_busy(url, False)
             self._idle_engines.put(url)
@@ -945,6 +1021,9 @@ class VoiceReader:
 
     def _playback_loop(self) -> None:
         while (job := self._playback.get()) is not None:
+            if isinstance(job, _VoiceBarrier):
+                job.done.set()
+                continue
             wav, file, text, index, offset = job
             if self._play:
                 self._notify_progress("play_start", file, text=text)
@@ -959,22 +1038,30 @@ class VoiceReader:
                     self._notify_progress("play_stop", file)
 
     def _notify_progress(self, kind: str, file: str, *, text: str = "", engine: str = "") -> None:
-        if self.on_progress is not None:
+        callback = self.on_progress
+        if callback is not None:
             talent_id = file.removesuffix(".wav").partition("_")[2]
-            self.on_progress(VoiceProgress(kind, talent_id, self._names.get(talent_id, talent_id), text, engine))
+            callback(VoiceProgress(kind, talent_id, self._names.get(talent_id, talent_id), text, engine))
 
     def _play_one(self, wav: bytes) -> bool:
         # 再生に失敗しても、スレッドを止めない（止まると以降の発言が読まれない）。デバイスが一瞬使えない場合に備え、1 回だけやり直す
         for attempt in range(2):
+            if self._cancelled.is_set():
+                return False
             try:
                 if winsound is not None:
                     winsound.PlaySound(wav, winsound.SND_MEMORY)
                 else:
-                    _play_with_command(self._player, wav)
+                    _play_with_command(self._player, wav, self._register_player)
                 return True
             except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                if self._cancelled.is_set():
+                    return False
                 if attempt == 0:
                     time.sleep(0.3)
                     continue
                 print(f"[voice] 再生に失敗したので、この音声を飛ばします（wav は保存済み）: {exc}", file=sys.stderr)
+            finally:
+                with self._player_lock:
+                    self._player_process = None
         return False
