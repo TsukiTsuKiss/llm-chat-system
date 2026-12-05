@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import statistics
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -106,3 +107,21 @@ def collect_synth_stats(
     ]
     stats.sort(key=lambda s: (s.median_ms_per_char is None, s.median_ms_per_char or 0.0, s.name))
     return stats, len(folders)
+
+
+def engine_seconds_per_char(
+    root: Path, urls: list[str], names_by_url: Mapping[str, str],
+) -> dict[str, float]:
+    """通常読み上げと再生成の最近の実績を、現在の接続先ごとの秒/文字にする。"""
+    try:
+        stats, _ = collect_synth_stats(root, names_by_url)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"ENGINE の合成実績を読み取れません: {exc}") from exc
+    by_name = {stat.name: stat.median_ms_per_char for stat in stats}
+    rates: dict[str, float] = {}
+    for url in urls:
+        normalized = url.rstrip("/")
+        rate = by_name.get(names_by_url.get(normalized, normalized))
+        if rate is not None and math.isfinite(rate) and rate > 0:
+            rates[url] = rate / 1000
+    return rates

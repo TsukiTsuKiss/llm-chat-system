@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 import json
+import queue
 import secrets
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -76,7 +77,7 @@ def regenerate_audio(
     cancel: Event | None = None, progress: RegenerationTimeline | None = None,
     allow_unrecorded: bool = False,
 ) -> RegenResult:
-    """wav が無い発言（force なら全発言）を、接続できる ENGINE に分けて合成し直す。"""
+    """wav が無い発言（force なら全発言）を、過去の速度を考慮して合成し直す。"""
     data = replay_data(root, session_id, allow_unrecorded=allow_unrecorded)
     audio_dir = replay_audio_dir(root, session_id, data)
     targets = [
@@ -109,12 +110,23 @@ def regenerate_audio(
     mapping = voice.load_voice_mapping(root, organization) if organization else {}
     roles = voice.load_voice_roles(root, organization) if organization else {}
     dictionary = voice.load_voice_dictionary(root, organization)
-    engine_pool = voice.EnginePool(engines)
     names = voice.engine_names_by_url(root)
+    rates = voice.engine_seconds_per_char(root, engines, names)
+    engine_pool = voice.EnginePool(engines, rates)
     log = _RegenerationLog(Path(root) / "sessions" / "audio" / session_id, force)
 
     def synthesize_chunk(chunk: str, entry: dict[str, Any], file: str) -> bytes:
-        with engine_pool.lease() as lease:
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise CancelledError()
+            try:
+                lease = engine_pool.lease(timeout=0.25 if cancel is not None else None, chars=len(chunk))
+                break
+            except queue.Empty:
+                continue
+        with lease:
+            if cancel is not None and cancel.is_set():
+                raise CancelledError()
             job = progress.begin(lease.url, file) if progress is not None else None
             began = time.monotonic() - log.started
             started_at = datetime.now(timezone.utc).isoformat()
@@ -136,27 +148,42 @@ def regenerate_audio(
                     record["engine_name"] = name
                 log.append(record)
 
-    jobs: list[tuple[str, list[Future[bytes]]]] = []
-    with ThreadPoolExecutor(max_workers=len(engines)) as pool:
-        for event in targets:
+    prepared: list[tuple[str, dict[str, Any], list[str]]] = []
+    for event in targets:
+        if cancel is not None and cancel.is_set():
+            break
+        if event.get("talent_id") == voice.USER_VOICE_ID:
+            entry = voice.user_voice_entry(mapping)
+        else:
+            entry = mapping.get(event["talent_id"])
+            if entry is not None:
+                entry = voice.variant_voice_entry(entry, event.get("variant"), event.get("slot") or "", roles)
+        if entry is None:
+            result.failed.append(event["file"])
+            continue
+        chunks = voice.split_for_speech(voice.apply_dictionary(event["text"], dictionary))
+        prepared.append((event["file"], entry, chunks))
+
+    pending = [
+        (job_index, chunk_index, chunk, entry, file)
+        for job_index, (file, entry, chunks) in enumerate(prepared)
+        for chunk_index, chunk in enumerate(chunks)
+    ]
+    if rates:
+        pending.sort(key=lambda item: len(item[2]), reverse=True)
+
+    workers = len(engines) * (2 if rates else 1)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        submitted: dict[tuple[int, int], Future[bytes]] = {}
+        for job_index, chunk_index, chunk, entry, file in pending:
             if cancel is not None and cancel.is_set():
                 break
-            if event.get("talent_id") == voice.USER_VOICE_ID:
-                entry = voice.user_voice_entry(mapping)
-            else:
-                entry = mapping.get(event["talent_id"])
-                if entry is not None:
-                    entry = voice.variant_voice_entry(entry, event.get("variant"), event.get("slot") or "", roles)
-            if entry is None:
-                result.failed.append(event["file"])
-                continue
-            chunks = voice.split_for_speech(voice.apply_dictionary(event["text"], dictionary))
-            futures: list[Future[bytes]] = []
-            for chunk in chunks:
-                if cancel is not None and cancel.is_set():
-                    break
-                futures.append(pool.submit(synthesize_chunk, chunk, entry, event["file"]))
-            jobs.append((event["file"], futures))
+            submitted[job_index, chunk_index] = pool.submit(synthesize_chunk, chunk, entry, file)
+        jobs = [
+            (file, [submitted[job_index, index] for index in range(len(chunks))
+                    if (job_index, index) in submitted])
+            for job_index, (file, _entry, chunks) in enumerate(prepared)
+        ]
 
         for file, futures in jobs:
             if cancel is not None and cancel.is_set():

@@ -154,6 +154,30 @@ def test_collect_synth_stats_reports_invalid_regeneration_log(tmp_path):
     assert "合成実績を読み取れません" in voice_ui.stats_text(tmp_path, 30)
 
 
+def test_engine_rates_use_normal_and_regeneration_history_with_engine_aliases(tmp_path):
+    from studio.voice_stats import engine_seconds_per_char
+
+    write_timeline(tmp_path, "saved", [synth("http://old:1", 0, 3, chars=100)])
+    regen = tmp_path / "sessions" / "audio" / "saved" / "regeneration"
+    regen.mkdir()
+    (regen / "run.jsonl").write_text(json.dumps(synth("http://old:1", 0, 9, chars=100)), encoding="utf-8")
+    rates = engine_seconds_per_char(
+        tmp_path, ["http://new:1", "http://unknown:1"],
+        {"http://old:1": "pc", "http://new:1": "pc"},
+    )
+    assert rates == {"http://new:1": pytest.approx(0.06)}
+
+
+def test_engine_rates_report_invalid_regeneration_history(tmp_path):
+    from studio.voice_stats import engine_seconds_per_char
+
+    directory = tmp_path / "sessions" / "audio" / "saved" / "regeneration"
+    directory.mkdir(parents=True)
+    (directory / "broken.jsonl").write_text("{broken", encoding="utf-8")
+    with pytest.raises(ValueError, match="ENGINE の合成実績を読み取れません"):
+        engine_seconds_per_char(tmp_path, ["http://e:1"], {})
+
+
 def test_collect_synth_stats_without_sessions(tmp_path):
     assert collect_synth_stats(tmp_path) == ([], 0)
     assert "記録がありません" in voice_ui.stats_markdown([], 0)

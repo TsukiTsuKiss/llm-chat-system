@@ -8,6 +8,7 @@ import os
 import queue
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,7 @@ import urllib.parse
 import urllib.request
 import wave
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
@@ -32,6 +33,7 @@ except ImportError:  # Windows 以外は保存のみ
     winsound = None  # type: ignore[assignment]
 
 from studio.voice_engines import engine_names_by_url, prefer_ipv4
+from studio.voice_stats import engine_seconds_per_char
 from studio.voice_timeline import TimelineRecorder
 
 # Windows 以外で wav を再生するコマンド（先に見つかったものを使う）
@@ -502,23 +504,92 @@ class EngineLease:
     def __exit__(
         self, _exc_type: type[BaseException] | None, _exc: BaseException | None, _traceback: TracebackType | None,
     ) -> None:
-        if not self.retired:
+        if self.retired:
+            self.pool.retire(self.url)
+        else:
             self.pool.add(self.url)
 
 
-class EnginePool:
-    """空いた ENGINE を1件ずつ貸し出し、使用後に戻す。"""
+@dataclass(eq=False)
+class _EngineRequest:
+    chars: int
+    url: str = ""
 
-    def __init__(self, urls: Sequence[str]) -> None:
-        self._idle: queue.Queue[str] = queue.Queue()
-        for url in dict.fromkeys(urls):
-            self._idle.put(url)
+
+class EnginePool:
+    """ENGINE を排他的に貸し出し、実績があれば予想完了時刻で割り振る。"""
+
+    def __init__(self, urls: Sequence[str], rates: Mapping[str, float] | None = None) -> None:
+        self._condition = threading.Condition()
+        self._idle = deque(dict.fromkeys(urls))
+        self._busy: dict[str, tuple[float, float]] = {}
+        self._rates = dict(rates or {})
+        self._default_rate = statistics.median(self._rates.values()) if self._rates else 0.0
+        self._waiting: dict[str, list[_EngineRequest]] = {}
 
     def add(self, url: str) -> None:
-        self._idle.put(url)
+        with self._condition:
+            self._busy.pop(url, None)
+            if url not in self._idle:
+                self._idle.append(url)
+            self._condition.notify_all()
 
-    def lease(self, timeout: float | None = None) -> EngineLease:
-        return EngineLease(self._idle.get(timeout=timeout), self)
+    def retire(self, url: str) -> None:
+        with self._condition:
+            self._busy.pop(url, None)
+            self._condition.notify_all()
+
+    def _choose(self, chars: int) -> str | None:
+        now = time.monotonic()
+        urls = list(self._idle) + list(self._busy)
+        if not urls:
+            return None
+
+        def finish(url: str) -> float:
+            rate = self._rates.get(url, self._default_rate)
+            started, duration = self._busy.get(url, (now, 0.0))
+            elapsed = now - started
+            remaining = max(duration - elapsed, duration * 0.25, elapsed - duration) if url in self._busy else 0.0
+            queued = sum(request.chars * rate for request in self._waiting.get(url, []))
+            return remaining + queued + chars * rate
+
+        return min(urls, key=finish)
+
+    def lease(self, timeout: float | None = None, *, chars: int = 0) -> EngineLease:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        request = _EngineRequest(chars)
+        with self._condition:
+            try:
+                while True:
+                    if not self._rates or chars <= 0:
+                        if self._idle:
+                            url = self._idle.popleft()
+                            self._busy[url] = (time.monotonic(), 0.0)
+                            return EngineLease(url, self)
+                    else:
+                        if request.url and request.url not in self._idle and request.url not in self._busy:
+                            self._waiting[request.url].remove(request)
+                            request.url = ""
+                        if not request.url:
+                            url = self._choose(chars)
+                            if url:
+                                request.url = url
+                                self._waiting.setdefault(url, []).append(request)
+                        if request.url and request.url in self._idle and self._waiting[request.url][0] is request:
+                            url = request.url
+                            self._waiting[url].remove(request)
+                            request.url = ""
+                            self._idle.remove(url)
+                            self._busy[url] = (time.monotonic(), chars * self._rates.get(url, self._default_rate))
+                            return EngineLease(url, self)
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
+                        raise queue.Empty
+                    self._condition.wait(remaining)
+            finally:
+                if request.url:
+                    self._waiting[request.url].remove(request)
+                    self._condition.notify_all()
 
 
 class EngineMonitor:
@@ -738,8 +809,8 @@ class _VoiceBarrier:
 class VoiceReader:
     """step_done イベントを順に音声化し、wav を保存する。play=True でサーバー側スピーカーも鳴らす。
 
-    base_url に複数の ENGINE を渡すと、文を空いている ENGINE に振り分けて並列に合成する。
-    次の発言の文は、前の発言の合成完了を待たずに空いた ENGINE へ投入する（結果は発言・文の順に回収）。
+    base_url に複数の ENGINE を渡すと、過去の合成速度から予想完了の早い ENGINE に文を振り分ける。
+    次の発言の文は前の発言の合成完了を待たずに投入する（結果は発言・文の順に回収）。
     standby は開始時に接続できなかった ENGINE。monitor が応答を検出したら合成に加わる。
     on_progress はワーカースレッドから呼ぶ。通知先はキュー送信など短い処理に限る。
     """
@@ -764,7 +835,8 @@ class VoiceReader:
         self._roles = roles or {}
         self._dictionary = dictionary or {}
         urls = list(dict.fromkeys([base_url] if isinstance(base_url, str) else base_url))
-        self._engine_pool = EnginePool(urls)
+        rates = engine_seconds_per_char(root, list(dict.fromkeys([*urls, *standby])), self._engine_names)
+        self._engine_pool = EnginePool(urls, rates)
         self._alive_engines = len(urls)
         self._monitor = monitor
         self._removed: set[str] = set(standby) - set(urls)
@@ -985,7 +1057,7 @@ class VoiceReader:
         while not self._failed:
             self._revive_engines()
             try:
-                lease = self._engine_pool.lease(timeout=1)
+                lease = self._engine_pool.lease(timeout=1, chars=len(chunk))
             except queue.Empty:
                 continue
             with lease:

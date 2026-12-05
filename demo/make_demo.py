@@ -804,7 +804,7 @@ def scene_voicevox(d: Demo, args) -> None:
     page.get_by_text("速さ（2 回目以降の中央値）").first.scroll_into_view_if_needed()
     d.wait(5.0)
 
-    d.caption("通常の読み上げと音声の再生成の実績から、ENGINE ごとの速さを集計できます", 3.5)
+    d.caption("通常・再生成の実績から ENGINE ごとの速さを集計し、文の割り振りに使います", 3.5)
     page.get_by_role("heading", name="過去セッションの速さ").scroll_into_view_if_needed()
     vis(page.get_by_role("button", name="集計を更新", exact=True)).click()
     d.wait(4.0)

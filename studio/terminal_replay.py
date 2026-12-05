@@ -27,7 +27,7 @@ from studio.voice import DEFAULT_BASE_URL, VoiceReader, _find_player, parse_voic
 from studio.voice_engines import EngineConfigError, expand_engine_spec
 from studio.voice_regen import missing_audio_files, regenerate_audio
 from studio.voice_timeline import (
-    TIMELINE_FILE, RegenerationTimeline, jump_utterance, playback_model, replay_audio_dir, replay_data,
+    TIMELINE_FILE, RegenerationTimeline, jump_utterance, playback_model, replay_audio_dir, replay_data, skip_silence,
 )
 
 if TYPE_CHECKING:
@@ -497,6 +497,11 @@ def show_replay(
 
     position = 0.0
     playing = plan.timed and plan.total > 0
+    continuous = True
+    playback = plan.playback or playback_model([
+        {"kind": "speaker_play", "t": play.start, "end": play.end, "file": play.file}
+        for play in plan.plays
+    ])
     timeline = False
     viewport = TimelineViewport()
     top = 0
@@ -508,6 +513,8 @@ def show_replay(
             now = time.monotonic()
             if playing:
                 position = min(plan.total, position + now - last)
+                if continuous:
+                    position = skip_silence(playback, position, plan.total)
                 if position >= plan.total:
                     playing = False
             last = now
@@ -557,8 +564,9 @@ def show_replay(
             else:
                 lines = [
                     f"[セッション再生] {plan.session_id} / {plan.title}",
-                    f"{'再生中' if playing else '停止中'} {position:.1f}/{plan.total:.1f}秒 | {'時間' if timeline else '会話'}",
-                    "Space: 再生/停止  ←/→: 前/次  F5: 時間  Esc: 戻る  Ctrl-Q: 終了",
+                    f"{'再生中' if playing else '停止中'} {position:.1f}/{plan.total:.1f}秒 | "
+                    f"{'連続' if continuous else '実時間'} | {'時間' if timeline else '会話'}",
+                    "Space:再生/停止 ←/→:前/次 M:方式 F5:時間 Esc:戻る Ctrl-Q:終了",
                 ]
                 lines.extend(body[top:top + body_height])
             overlays = {
@@ -582,6 +590,8 @@ def show_replay(
                 audio.stop()
                 position = plan.jump(position, -1 if key == curses.KEY_LEFT else 1)
                 follow = True
+            elif key in ("m", "M") and plan.timed:
+                continuous = not continuous
             elif key in (curses.KEY_F5, "\x14"):
                 timeline = not timeline
                 top, follow = 0, True

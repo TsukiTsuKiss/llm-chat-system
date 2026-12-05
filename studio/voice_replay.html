@@ -299,17 +299,12 @@ let drawnModel = null, drawnSig = "", drawnAt = -1e9, lastNowHtml = "";
 const fmt = (s) => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, "0")}`;
 const speed = () => parseFloat($("speed").value);
 
-// 連続再生で、発言と発言の間に残す無音（秒）
-const CONTINUOUS_GAP = 0.3;
-
-// 連続再生: 音が鳴っていない区間（回答・合成の待ち）を飛ばし、次の発言の手前まで時計を進める
 function skipSilence(t) {
-  const plays = model.plays;
-  if (!plays.length || plays.some((p) => p.start <= t && t < p.end)) return t;
-  let next = null;
-  for (const p of plays) if (p.start > t && (!next || p.start < next.start)) next = p;
-  if (!next) return total;
-  return next.start - t > CONTINUOUS_GAP ? next.start - CONTINUOUS_GAP : t;
+  for (const [start, target] of DATA.playback.silence_skips) {
+    if (start <= t && t < target) return target;
+  }
+  const tail = DATA.playback.silence_tail;
+  return tail !== null && t >= tail ? total : t;
 }
 
 function pxPerSec() {

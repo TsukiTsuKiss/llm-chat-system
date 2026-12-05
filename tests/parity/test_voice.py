@@ -1460,6 +1460,39 @@ def test_shared_replay_navigation_in_browser_and_terminal(tmp_path: Path):
             browser.close()
 
 
+def test_continuous_replay_skips_same_silence_in_browser_and_terminal():
+    from playwright.sync_api import sync_playwright
+    from studio.voice_timeline import _render_page, playback_model, skip_silence
+
+    events = [
+        {"kind": "speaker_play", "t": 2, "end": 4, "file": "01_a.wav"},
+        {"kind": "speaker_play", "t": 3, "end": 6, "file": "02_b.wav"},
+        {"kind": "speaker_play", "t": 6.2, "end": 7, "file": "03_c.wav"},
+        {"kind": "speaker_play", "t": 10, "end": 11, "file": "04_d.wav"},
+        {"kind": "end", "t": 13},
+    ]
+    shared = playback_model(events)
+    cases = [(0, 1.7), (1.8, 1.8), (2, 2), (4.5, 4.5), (6.1, 6.1),
+             (7, 9.7), (9.8, 9.8), (10.5, 10.5), (11, 14)]
+    for position, expected in cases:
+        assert skip_silence(shared, position, 14) == pytest.approx(expected)
+    assert skip_silence(playback_model([]), 5, 14) == 5
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium がインストールされていません")
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.set_content(_render_page({"events": events, "playback": shared}))
+            assert page.locator("#mode").input_value() == "continuous"
+            for position, expected in cases:
+                assert page.evaluate("(t) => skipSilence(t)", position) == pytest.approx(expected)
+            page.set_content(_render_page({"events": [], "playback": playback_model([])}))
+            assert page.evaluate("skipSilence(5)") == 5
+        finally:
+            browser.close()
+
+
 def test_live_replay_uses_snapshot_and_reports_fetch_failure(tmp_path: Path):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -1499,6 +1532,7 @@ def test_live_replay_uses_snapshot_and_reports_fetch_failure(tmp_path: Path):
             page.evaluate("pause()")
             assert page.evaluate("LIVE") is False
             assert page.evaluate("DATA.playback.utterance_starts") == [1, 5]
+            assert page.evaluate("skipSilence(0)") == pytest.approx(0.7)
             assert page.evaluate("() => { now = 1.1; jumpUtterance(1); return now; }") == 5
             page.close()
             page = browser.new_page()
@@ -1871,6 +1905,216 @@ def test_synthesis_assigns_next_chunk_to_free_engine(tmp_path: Path, monkeypatch
     wav_path = tmp_path / "sessions" / "audio" / ("r1" if regenerate else "live") / "01_a.wav"
     with wave.open(str(wav_path), "rb") as wav:
         assert wav.readframes(wav.getnframes()) == b"\x01\x00\x02\x00\x03\x00\x04\x00"
+
+
+@pytest.mark.parametrize("regenerate", [False, True])
+def test_synthesis_uses_past_speeds_to_keep_long_chunks_off_slow_engine(tmp_path: Path, monkeypatch, regenerate):
+    import threading
+    from studio.voice_regen import regenerate_audio
+
+    if regenerate:
+        _regen_session(tmp_path)
+    history = tmp_path / "sessions" / "audio" / "history"
+    history.mkdir(parents=True)
+    (history / "timeline.jsonl").write_text("\n".join(json.dumps(r) for r in [
+        {"kind": "synth", "engine": "http://fast", "t": 0, "end": 3, "chars": 100},
+        {"kind": "synth", "engine": "http://slow", "t": 0, "end": 20, "chars": 100},
+    ]), encoding="utf-8")
+    fast_started, release, second_lease, slow_started = (threading.Event() for _ in range(4))
+    lock = threading.Lock()
+    attempts = 0
+    calls = []
+    errors = []
+    original_lease = voice.EnginePool.lease
+
+    def track_lease(pool, *args, **kwargs):
+        nonlocal attempts
+        with lock:
+            attempts += 1
+            if attempts >= 2:
+                second_lease.set()
+        return original_lease(pool, *args, **kwargs)
+
+    def synthesize(text, _entry, url):
+        with lock:
+            calls.append((text, url))
+            first = len(calls) == 1
+        if url == "http://slow":
+            slow_started.set()
+        if first:
+            fast_started.set()
+            assert release.wait(5)
+        return _wav(b"\x01\x00" * 24)
+
+    monkeypatch.setattr(voice.EnginePool, "lease", track_lease)
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "split_for_speech", lambda _text: ["a" * 100, "b" * 110])
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+
+    def run():
+        try:
+            if regenerate:
+                result = regenerate_audio(tmp_path, "r1", urls=["http://slow", "http://fast"])
+                assert not result.failed
+            else:
+                reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=False,
+                                     base_url=["http://slow", "http://fast"])
+                reader.begin_session("live")
+                reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": "test"}))
+                reader.close()
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert fast_started.wait(5) and second_lease.wait(5)
+        assert not slow_started.wait(0.3)
+    finally:
+        release.set()
+        worker.join(timeout=10)
+    assert not worker.is_alive() and not errors
+    assert len(calls) >= 2 and all(url == "http://fast" for _, url in calls)
+
+
+def test_engine_pool_uses_idle_slow_engine_for_short_work():
+    import threading
+
+    pool = voice.EnginePool(["slow", "fast"], {"slow": 0.2, "fast": 0.03})
+    first = pool.lease(chars=100)
+    assert first.url == "fast"
+    waiting = threading.Event()
+    assigned = []
+
+    def long_work():
+        waiting.set()
+        with pool.lease(timeout=3, chars=100) as lease:
+            assigned.append(lease.url)
+
+    thread = threading.Thread(target=long_work)
+    thread.start()
+    try:
+        assert waiting.wait(1)
+        with pool.lease(timeout=1, chars=1) as short:
+            assert short.url == "slow"
+    finally:
+        first.__exit__(None, None, None)
+        thread.join(timeout=5)
+    assert not thread.is_alive() and assigned == ["fast"]
+
+
+def test_engine_pool_reassigns_waiting_work_when_engine_is_retired():
+    import threading
+
+    pool = voice.EnginePool(["slow", "fast"], {"slow": 0.2, "fast": 0.03})
+    first = pool.lease(chars=100)
+    entered, done = threading.Event(), threading.Event()
+    assigned = []
+
+    def long_work():
+        entered.set()
+        with pool.lease(timeout=3, chars=100) as lease:
+            assigned.append(lease.url)
+        done.set()
+
+    thread = threading.Thread(target=long_work)
+    thread.start()
+    try:
+        assert entered.wait(1)
+        first.retired = True
+        first.__exit__(None, None, None)
+        assert done.wait(3)
+    finally:
+        thread.join(timeout=5)
+    assert not thread.is_alive() and assigned == ["slow"]
+    pool.add("fast")
+    with pool.lease(timeout=1, chars=100) as lease:
+        assert lease.url == "fast"
+
+
+def test_engine_pool_timeout_releases_waiting_reservation():
+    import queue
+
+    pool = voice.EnginePool(["slow", "fast"], {"slow": 0.2, "fast": 0.03})
+    first = pool.lease(chars=100)
+    try:
+        with pytest.raises(queue.Empty):
+            pool.lease(timeout=0.01, chars=100)
+    finally:
+        first.__exit__(None, None, None)
+    with pool.lease(timeout=1, chars=100) as lease:
+        assert lease.url == "fast"
+
+
+def test_regeneration_prioritizes_long_chunks_but_joins_in_original_order(tmp_path: Path, monkeypatch):
+    from studio.voice_regen import regenerate_audio
+
+    audio = _regen_session(tmp_path)
+    history = tmp_path / "sessions" / "audio" / "history"
+    history.mkdir()
+    (history / "timeline.jsonl").write_text(json.dumps({
+        "kind": "synth", "engine": "http://e1", "t": 0, "end": 1, "chars": 100,
+    }), encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "split_for_speech", lambda _text: ["a", "bbbb", "cc"])
+    monkeypatch.setattr(
+        voice, "synthesize", lambda text, *_args: calls.append(text) or _wav(bytes([ord(text[0]), 0])),
+    )
+    result = regenerate_audio(tmp_path, "r1", urls=["http://e1"])
+    assert not result.failed and len(result.created) == 2
+    assert calls[:2] == ["bbbb", "bbbb"]
+    with wave.open(str(audio / "01_a.wav"), "rb") as wav:
+        assert wav.readframes(wav.getnframes()) == b"a\x00b\x00c\x00"
+
+
+def test_regeneration_cancels_workers_waiting_for_faster_engine(tmp_path: Path, monkeypatch):
+    import threading
+    from studio.voice_regen import regenerate_audio
+
+    _regen_session(tmp_path)
+    history = tmp_path / "sessions" / "audio" / "history"
+    history.mkdir()
+    (history / "timeline.jsonl").write_text("\n".join(json.dumps(r) for r in [
+        {"kind": "synth", "engine": "http://fast", "t": 0, "end": 3, "chars": 100},
+        {"kind": "synth", "engine": "http://slow", "t": 0, "end": 20, "chars": 100},
+    ]), encoding="utf-8")
+    entered, release, second_lease, cancel = (threading.Event() for _ in range(4))
+    calls, results = [], []
+    lock = threading.Lock()
+    attempts = 0
+    original_lease = voice.EnginePool.lease
+
+    def track_lease(pool, *args, **kwargs):
+        nonlocal attempts
+        with lock:
+            attempts += 1
+            if attempts >= 2:
+                second_lease.set()
+        return original_lease(pool, *args, **kwargs)
+
+    def synthesize(_text, _entry, url):
+        calls.append(url)
+        entered.set()
+        assert release.wait(5)
+        return _wav(b"\x01\x00")
+
+    monkeypatch.setattr(voice.EnginePool, "lease", track_lease)
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "split_for_speech", lambda _text: ["a" * 100, "b" * 110])
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    thread = threading.Thread(target=lambda: results.append(
+        regenerate_audio(tmp_path, "r1", urls=["http://slow", "http://fast"], cancel=cancel)
+    ))
+    thread.start()
+    try:
+        assert entered.wait(5) and second_lease.wait(5)
+        cancel.set()
+    finally:
+        release.set()
+        thread.join(timeout=10)
+    assert not thread.is_alive() and len(calls) == 1
+    assert "中止" in results[0].message
 
 
 @pytest.mark.parametrize("regenerate", [False, True])

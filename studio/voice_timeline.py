@@ -165,6 +165,7 @@ def _render_page(data: dict[str, Any]) -> str:
 
 
 _USER_PLAY_GAP = 0.3
+_CONTINUOUS_GAP = 0.3
 _BACK_RESTART = 2.0
 _JUMP_TOLERANCE = 0.01
 
@@ -222,14 +223,30 @@ def playback_model(events: list[dict[str, Any]], *, include_unrecorded: bool = T
                     cursor = start + duration + _USER_PLAY_GAP
     plays.sort(key=lambda play: play["start"])
     starts: dict[str, float] = {}
+    silence_skips: list[list[float]] = []
+    cursor = 0.0
     for play in plays:
         starts.setdefault(play["file"], play["start"])
+        if play["start"] - cursor > _CONTINUOUS_GAP:
+            silence_skips.append([cursor, play["start"] - _CONTINUOUS_GAP])
+        cursor = max(cursor, play["start"], play["end"])
     return {
         "plays": plays,
         "utterance_starts": sorted(starts.values()),
         "back_restart": _BACK_RESTART,
         "tolerance": _JUMP_TOLERANCE,
+        "silence_skips": silence_skips,
+        "silence_tail": cursor if plays else None,
     }
+
+
+def skip_silence(model: dict[str, Any], position: float, total: float) -> float:
+    """Web・ターミナル版共通の無音区間を、次の音声の手前まで飛ばす。"""
+    for start, target in model["silence_skips"]:
+        if start <= position < target:
+            return target
+    tail = model["silence_tail"]
+    return total if tail is not None and position >= tail else position
 
 
 def jump_utterance(model: dict[str, Any], position: float, direction: int) -> float:

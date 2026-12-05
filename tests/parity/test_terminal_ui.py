@@ -714,7 +714,7 @@ def test_replay_highlights_only_the_playing_answer(tmp_path, monkeypatch):
          replay.ReplayText(1, "話者", "再生中の回答", "02_a.wav")],
         [], [replay.ReplayPlay(2, 4, "02_a.wav")], [], [], 5, True, {"a": "話者"},
     )
-    clock = iter([0.0, 0.0, 3.0, 3.0])
+    clock = iter([0.0, 0.0, 1.3, 1.3])
     keys = iter([None, " ", "\x1b"])
     frames = []
 
@@ -741,6 +741,43 @@ def test_replay_highlights_only_the_playing_answer(tmp_path, monkeypatch):
     assert "話者: 古い回答" not in active
     stopped = [text for entries in frames[2][1].values() for _, text, attr in entries if attr == 0x100]
     assert "話者: 再生中の回答" not in stopped
+
+
+def test_replay_switches_between_continuous_and_realtime(tmp_path, monkeypatch):
+    import curses
+    import types
+    import studio.terminal_replay as replay
+
+    plan = replay.ReplayPlan(
+        "saved", "solo", tmp_path, [], [],
+        [replay.ReplayPlay(5, 6, "01_a.wav"), replay.ReplayPlay(20, 22, "02_a.wav")],
+        [], [], 25, True, {},
+    )
+    clock = iter([0, 0, 0.1, 1.5, 1.6, 1.7, 1.8, 1.9])
+    keys = iter(["m", None, "M", " ", "m", " ", "\x1b"])
+    frames, positions, stops = [], [], []
+
+    class Screen:
+        def getmaxyx(self): return 24, 100
+        def get_wch(self): return next(keys)
+
+    class Audio:
+        def __init__(self, _plan):
+            self.running, self.warnings = {}, []
+        def sync(self, position, playing):
+            positions.append((position, playing))
+        def stop(self): stops.append(len(positions))
+
+    monkeypatch.setattr(replay, "LocalAudio", Audio)
+    monkeypatch.setattr(replay, "time", types.SimpleNamespace(monotonic=lambda: next(clock)))
+    monkeypatch.setattr(curses, "termattrs", lambda: 0)
+    monkeypatch.setattr(replay, "_draw_lines", lambda _s, lines, *_args: frames.append(lines))
+    assert not replay.show_replay(Screen(), plan, 0)
+    assert [position for position, _ in positions] == pytest.approx([4.7, 4.8, 6.2, 19.7, 19.7, 19.7, 19.8])
+    assert [playing for _, playing in positions] == [True, True, True, True, False, False, True]
+    assert "連続" in frames[0][1] and "実時間" in frames[1][1] and "連続" in frames[3][1]
+    assert "M:方式" in frames[0][2]
+    assert stops == [4, 6, 7]
 
 
 def test_replay_small_terminal_shows_resize_guidance(tmp_path, monkeypatch):
@@ -1167,12 +1204,12 @@ def test_replay_timeline_zoom_keeps_arrow_keys_for_utterances(tmp_path, monkeypa
     monkeypatch.setattr(curses, "termattrs", lambda: 0)
     monkeypatch.setattr(replay, "_draw_lines", lambda _s, lines, *_args: frames.append(lines))
     assert not replay.show_replay(Screen(), plan, 0)
-    assert any("0.0〜1.0" in line for line in frames[2])
-    assert any("4.0〜5.0" in line for line in frames[3])
-    assert any("3.5〜4.5" in line for line in frames[4])
-    assert any("4.0〜5.0" in line for line in frames[5])
-    assert any("3.5〜4.5" in line for line in frames[6])
-    assert any("4.0〜5.0" in line for line in frames[7])
+    assert any("2.4〜4.7" in line for line in frames[2])
+    assert any("2.6〜5.0" in line for line in frames[3])
+    assert any("1.5〜3.8" in line for line in frames[4])
+    assert any("2.6〜5.0" in line for line in frames[5])
+    assert any("1.5〜3.8" in line for line in frames[6])
+    assert any("2.6〜5.0" in line for line in frames[7])
 
 
 def test_timeline_reconstructs_overlapping_parallel_answers_after_completion():
