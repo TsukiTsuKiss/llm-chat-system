@@ -207,11 +207,11 @@ def test_replay_without_timing_preserves_conversation_order(tmp_path):
 
     _replay_fixture(tmp_path)
     plan = load_replay(tmp_path, "saved")
-    assert not plan.timed
+    assert plan.timed
     assert [(text.name, text.text) for text in plan.texts] == [
         ("あなた", "質問"), ("話者", "**元の回答**")
     ]
-    assert "一括表示" in plan.warnings[0]
+    assert "実際のタイミング記録がない" in plan.warnings[0]
 
 
 def test_replay_generates_missing_user_audio_and_reuses_it(tmp_path, monkeypatch):
@@ -353,16 +353,34 @@ def test_replay_recreates_existing_user_and_answer_audio(tmp_path, monkeypatch):
     assert any("2 件" in warning for warning in plans[0].warnings)
 
 
-def test_replay_cannot_recreate_audio_without_timing(tmp_path, monkeypatch):
+def test_replay_recreates_audio_without_timing(tmp_path, monkeypatch):
+    import io
+    import wave
     import studio.terminal_replay as replay
+    from studio import voice
 
-    _replay_fixture(tmp_path)
+    audio = _replay_fixture(tmp_path)
+    org = tmp_path / "organizations" / "solo"
+    org.mkdir(parents=True)
+    (org / "voice_mapping.json").write_text(json.dumps({"a": {"speaker": 1}}), encoding="utf-8")
+    wav_data = io.BytesIO()
+    with wave.open(wav_data, "wb") as wav:
+        wav.setparams((1, 2, 10, 0, "NONE", "not compressed"))
+        wav.writeframes(b"\x01\x00" * 4)
+    spoken = []
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "synthesize", lambda text, *_args: spoken.append(text) or wav_data.getvalue())
     plans = []
     monkeypatch.setattr(replay, "select_replay", lambda *_args: ("saved", False, True))
-    monkeypatch.setattr(replay, "regenerate_audio", lambda *_args, **_kwargs: pytest.fail("記録なしでは生成しない"))
+    monkeypatch.setattr(replay, "_draw_lines", lambda *_args: None)
+    monkeypatch.setattr(replay, "_key", lambda _screen: threading.Event().wait(0.001) or None)
     monkeypatch.setattr(replay, "show_replay", lambda _screen, plan, *_args: plans.append(plan) or False)
-    assert not replay.run_replay(_ReplayScreen(), tmp_path, 0)
-    assert any("音声を作り直せません" in warning for warning in plans[0].warnings)
+    assert not replay.run_replay(_ReplayScreen(), tmp_path, 0, voicevox_url="http://voice.test")
+    assert sorted(spoken) == ["元の回答", "質問"]
+    assert {p.file for p in plans[0].plays} == {"u01_user.wav", "01_a.wav"}
+    assert plans[0].jump(0, 1) == pytest.approx(0.7)
+    assert any("実際のタイミング記録がない" in warning for warning in plans[0].warnings)
+    assert not (audio / "timeline.jsonl").exists()
 
 
 @pytest.mark.parametrize("force", [False, True])
@@ -466,7 +484,7 @@ def test_replay_cancels_audio_generation_before_returning(tmp_path, monkeypatch,
     )
     cancelled = threading.Event()
 
-    def regenerate(_root, _session_id, *, urls, force, cancel, progress):
+    def regenerate(_root, _session_id, *, urls, force, cancel, progress, allow_unrecorded):
         assert cancel.wait(5)
         cancelled.set()
         return RegenResult(message="中止しました")
@@ -478,6 +496,31 @@ def test_replay_cancels_audio_generation_before_returning(tmp_path, monkeypatch,
     monkeypatch.setattr(replay, "show_replay", lambda *_args: pytest.fail("中止後に再生が開始された"))
     assert replay.run_replay(_ReplayScreen(), tmp_path, 0, voicevox_url="http://voice.test") == quit_requested
     assert cancelled.is_set()
+
+
+def test_replay_reports_measurement_error_when_cancelled(tmp_path, monkeypatch):
+    import studio.terminal_replay as replay
+    from studio.voice_regen import RegenResult
+
+    audio = _replay_fixture(tmp_path)
+    (audio / "timeline.jsonl").write_text(
+        json.dumps({"kind": "turn_start", "t": 0, "turn": 1}) + "\n"
+        + json.dumps({"kind": "end", "t": 1}), encoding="utf-8",
+    )
+    screens = []
+
+    def regenerate(_root, _session_id, *, urls, force, cancel, progress, allow_unrecorded):
+        assert cancel.wait(5)
+        return RegenResult(log_error="実績の保存に失敗")
+
+    monkeypatch.setattr(replay, "select_replay", lambda *_args: ("saved", False, False))
+    monkeypatch.setattr(replay, "_draw_lines", lambda _screen, lines, *_args: screens.append(lines))
+    monkeypatch.setattr(
+        replay, "_key", lambda _screen: "\n" if screens[-1][0] == "実績の保存に失敗" else "\x1b",
+    )
+    monkeypatch.setattr(replay, "regenerate_audio", regenerate)
+    assert not replay.run_replay(_ReplayScreen(), tmp_path, 0)
+    assert any("実績の保存に失敗" in line for lines in screens for line in lines)
 
 
 def test_replay_uses_recorded_times_and_utterance_navigation(tmp_path):

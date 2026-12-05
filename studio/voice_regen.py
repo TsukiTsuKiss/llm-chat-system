@@ -5,14 +5,20 @@
 
 from __future__ import annotations
 
+import json
+import secrets
+import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 from typing import Any
 
 from studio import voice
-from studio.voice_timeline import RegenerationTimeline, replay_data
+from studio.voice_stats import REGENERATION_DIR
+from studio.voice_timeline import RegenerationTimeline, replay_audio_dir, replay_audio_file, replay_data
 
 
 @dataclass
@@ -20,33 +26,64 @@ class RegenResult:
     created: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     message: str = ""
+    log_error: str = ""
 
 
-def missing_audio_files(root: Path, session_id: str) -> list[str]:
+class _RegenerationLog:
+    def __init__(self, audio_dir: Path, force: bool) -> None:
+        self.started = time.monotonic()
+        self._lock = threading.Lock()
+        self.error = ""
+        stamp = datetime.now(timezone.utc)
+        directory = audio_dir / REGENERATION_DIR
+        self.path = directory / f"{stamp.strftime('%Y%m%dT%H%M%S')}_{secrets.token_hex(8)}.jsonl"
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            with self.path.open("x", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "kind": "regeneration_start", "started_at": stamp.isoformat(), "force": force,
+                }) + "\n")
+        except OSError as exc:
+            self.error = f"再生成の実績を保存できません: {exc}"
+
+    def append(self, record: dict[str, Any]) -> None:
+        with self._lock:
+            if self.error:
+                return
+            try:
+                with self.path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            except OSError as exc:
+                self.error = f"再生成の実績を保存できません: {exc}"
+
+
+def missing_audio_files(root: Path, session_id: str, *, allow_unrecorded: bool = False) -> list[str]:
     """記録に本文があり、wav が無い発言のファイル名。記録がなければ空。"""
     try:
-        data = replay_data(root, session_id)
+        data = replay_data(root, session_id, allow_unrecorded=allow_unrecorded)
     except FileNotFoundError:
         return []
-    audio_dir = Path(root) / "sessions" / "audio" / session_id
+    audio_dir = replay_audio_dir(root, session_id, data)
     return [
         e["file"] for e in data["events"]
-        if e.get("kind") == "utterance_text" and not e.get("text_only") and not (audio_dir / e["file"]).is_file()
+        if e.get("kind") == "utterance_text" and not e.get("text_only")
+        and not replay_audio_file(audio_dir, e["file"]).is_file()
     ]
 
 
 def regenerate_audio(
     root: Path, session_id: str, *, urls: list[str], force: bool = False,
     cancel: Event | None = None, progress: RegenerationTimeline | None = None,
+    allow_unrecorded: bool = False,
 ) -> RegenResult:
     """wav が無い発言（force なら全発言）を、接続できる ENGINE に分けて合成し直す。"""
-    data = replay_data(root, session_id)
-    audio_dir = Path(root) / "sessions" / "audio" / session_id
+    data = replay_data(root, session_id, allow_unrecorded=allow_unrecorded)
+    audio_dir = replay_audio_dir(root, session_id, data)
     targets = [
         e
         for e in data["events"]
         if e.get("kind") == "utterance_text" and not e.get("text_only")
-        and (force or not (audio_dir / e["file"]).is_file())
+        and (force or not replay_audio_file(audio_dir, e["file"]).is_file())
     ]
     result = RegenResult()
     if not targets:
@@ -54,7 +91,7 @@ def regenerate_audio(
         return result
 
     engines = []
-    for url in urls:
+    for url in dict.fromkeys(urls):
         if cancel is not None and cancel.is_set():
             result.message = "音声生成を中止しました"
             return result
@@ -72,21 +109,35 @@ def regenerate_audio(
     mapping = voice.load_voice_mapping(root, organization) if organization else {}
     roles = voice.load_voice_roles(root, organization) if organization else {}
     dictionary = voice.load_voice_dictionary(root, organization)
+    engine_pool = voice.EnginePool(engines)
+    names = voice.engine_names_by_url(root)
+    log = _RegenerationLog(Path(root) / "sessions" / "audio" / session_id, force)
 
-    def synthesize_chunk(chunk: str, entry: dict[str, Any], url: str, file: str) -> bytes:
-        job = progress.begin(url, file) if progress is not None else None
-        succeeded = False
-        try:
-            wav = voice.synthesize(chunk, entry, url)
-            succeeded = True
-            return wav
-        finally:
-            if progress is not None and job is not None:
-                progress.finish(job, failed=not succeeded)
+    def synthesize_chunk(chunk: str, entry: dict[str, Any], file: str) -> bytes:
+        with engine_pool.lease() as lease:
+            job = progress.begin(lease.url, file) if progress is not None else None
+            began = time.monotonic() - log.started
+            started_at = datetime.now(timezone.utc).isoformat()
+            succeeded = False
+            try:
+                wav = voice.synthesize(chunk, entry, lease.url)
+                succeeded = True
+                return wav
+            finally:
+                finished = time.monotonic() - log.started
+                if progress is not None and job is not None:
+                    progress.finish(job, failed=not succeeded)
+                record: dict[str, Any] = {
+                    "kind": "synth", "t": began, "end": finished,
+                    "started_at": started_at, "engine": lease.url, "file": file,
+                    "chars": len(chunk), "failed": not succeeded,
+                }
+                if name := names.get(lease.url.rstrip("/")):
+                    record["engine_name"] = name
+                log.append(record)
 
     jobs: list[tuple[str, list[Future[bytes]]]] = []
     with ThreadPoolExecutor(max_workers=len(engines)) as pool:
-        count = 0
         for event in targets:
             if cancel is not None and cancel.is_set():
                 break
@@ -104,8 +155,7 @@ def regenerate_audio(
             for chunk in chunks:
                 if cancel is not None and cancel.is_set():
                     break
-                futures.append(pool.submit(synthesize_chunk, chunk, entry, engines[count % len(engines)], event["file"]))
-                count += 1
+                futures.append(pool.submit(synthesize_chunk, chunk, entry, event["file"]))
             jobs.append((event["file"], futures))
 
         for file, futures in jobs:
@@ -129,7 +179,7 @@ def regenerate_audio(
             if failed or not wavs:
                 result.failed.append(file)
                 continue
-            path = audio_dir / file
+            path = replay_audio_file(audio_dir, file)
             path.parent.mkdir(parents=True, exist_ok=True)
             if not force and path.is_file():
                 continue
@@ -140,10 +190,15 @@ def regenerate_audio(
             for _, futures in jobs:
                 for future in futures:
                     future.cancel()
-    if cancel is not None and cancel.is_set():
+    cancelled = cancel is not None and cancel.is_set()
+    log.append({"kind": "regeneration_end", "cancelled": cancelled})
+    result.log_error = log.error
+    if cancelled:
         result.message = f"音声生成を中止しました（{len(result.created)} 件は作成済みです）"
-        return result
-    result.message = f"音声を {len(result.created)} 件作り直しました"
-    if result.failed:
-        result.message += f"（{len(result.failed)} 件は作れませんでした）"
+    else:
+        result.message = f"音声を {len(result.created)} 件作り直しました"
+        if result.failed:
+            result.message += f"（{len(result.failed)} 件は作れませんでした）"
+    if result.log_error:
+        result.message += f"（{result.log_error}）"
     return result

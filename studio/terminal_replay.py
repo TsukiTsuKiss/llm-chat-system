@@ -26,7 +26,9 @@ from studio.session_report import (
 from studio.voice import DEFAULT_BASE_URL, VoiceReader, _find_player, parse_voicevox_urls
 from studio.voice_engines import EngineConfigError, expand_engine_spec
 from studio.voice_regen import missing_audio_files, regenerate_audio
-from studio.voice_timeline import TIMELINE_FILE, RegenerationTimeline, jump_utterance, playback_model, replay_data
+from studio.voice_timeline import (
+    TIMELINE_FILE, RegenerationTimeline, jump_utterance, playback_model, replay_audio_dir, replay_data,
+)
 
 if TYPE_CHECKING:
     from studio.terminal_ui import TerminalTimeline, TimelineLine, TimelineViewport
@@ -129,14 +131,15 @@ def load_replay(root: Path, session_id: str) -> ReplayPlan:
     if timeline.is_file() and timeline.resolve().parent != audio_dir.resolve():
         raise ValueError("タイムラインがセッション外を指しています")
     recorded_events = read_jsonl(timeline) if timeline.is_file() else []
-    if recorded_events:
+    if recorded_events or not timeline.exists():
         for event in recorded_events:
             filename = event.get("file")
             if filename:
                 if not isinstance(filename, str):
                     raise ValueError("音声ファイル名が不正です")
                 _audio_path(audio_dir, filename)
-        data = replay_data(root, session_id)
+        data = replay_data(root, session_id, allow_unrecorded=True)
+        audio_dir = replay_audio_dir(root, session_id, data)
         events = data["events"]
         warnings = list(data["warnings"])
         timed = True
@@ -199,7 +202,8 @@ def load_replay(root: Path, session_id: str) -> ReplayPlan:
             name = str(event.get("name") or recorded_name)
             voice_names[tid] = str(event.get("name") or tid)
             start = max(0.0, stamp - elapsed) if elapsed > 0 else recorded_start
-            spans.append(ReplaySpan("LLM回答", name, start, stamp))
+            if not event.get("synthetic"):
+                spans.append(ReplaySpan("LLM回答", name, start, stamp))
             event_turn = event.get("turn")
             index = data["step_matches"].get(event_index)
             if index is not None:
@@ -610,7 +614,7 @@ def run_replay(
     plan = load_replay(root, session_id)
     if force and not plan.timed:
         plan.warnings.append("タイミング記録がないため音声を作り直せません。")
-    if plan.timed and (force or missing_audio_files(root, session_id)):
+    if plan.timed and (force or missing_audio_files(root, session_id, allow_unrecorded=True)):
         try:
             urls = parse_voicevox_urls(expand_engine_spec(voicevox_url, root, DEFAULT_BASE_URL))
         except EngineConfigError as exc:
@@ -625,7 +629,8 @@ def run_replay(
             top = 0
             with ThreadPoolExecutor(max_workers=1) as pool:
                 future = pool.submit(
-                    regenerate_audio, root, session_id, urls=urls, force=force, cancel=cancel, progress=progress,
+                    regenerate_audio, root, session_id, urls=urls, force=force, cancel=cancel,
+                    progress=progress, allow_unrecorded=True,
                 )
                 try:
                     while not future.done():
@@ -669,6 +674,14 @@ def run_replay(
                     if not future.done():
                         cancel.set()
             if cancelled:
+                if result.log_error:
+                    while True:
+                        _draw_lines(screen, [result.log_error, "Enter / Esc: 戻る  Ctrl-Q: 終了"], reserved)
+                        key = _key(screen)
+                        if key in ("\x11", "\x03"):
+                            return True
+                        if key in ("\n", "\r", curses.KEY_ENTER, "\x1b"):
+                            break
                 return quit_requested
             plan = load_replay(root, session_id)
             plan.warnings.insert(0, result.message)

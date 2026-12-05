@@ -117,6 +117,43 @@ def test_collect_synth_stats_limits_to_recent_sessions(tmp_path):
     assert read == 1 and [s.name for s in stats] == ["http://new:1"]
 
 
+def test_collect_synth_stats_includes_recent_regeneration_of_old_session(tmp_path):
+    import os
+    from studio.voice_stats import REGENERATION_DIR
+
+    write_timeline(tmp_path, "old", [synth("http://e:1", 0, 1, chars=10)])
+    write_timeline(tmp_path, "new", [synth("http://other:1", 0, 2, chars=10)])
+    old = tmp_path / "sessions" / "audio" / "old"
+    new = tmp_path / "sessions" / "audio" / "new"
+    os.utime(old / "timeline.jsonl", (100, 100))
+    os.utime(new / "timeline.jsonl", (200, 200))
+    regen = old / REGENERATION_DIR
+    regen.mkdir()
+    run = regen / "run.jsonl"
+    run.write_text("\n".join(json.dumps(record) for record in [
+        {"kind": "regeneration_start"},
+        synth("http://e:1", 0, 3, chars=10),
+        synth("http://e:1", 0, 10, chars=10, failed=True),
+        {"kind": "regeneration_end", "cancelled": False},
+    ]), encoding="utf-8")
+    os.utime(run, (300, 300))
+    stats, read = collect_synth_stats(tmp_path, recent_sessions=1)
+    assert read == 1 and len(stats) == 1
+    assert stats[0].name == "http://e:1"
+    assert (stats[0].calls, stats[0].regenerated, stats[0].failed) == (2, 1, 1)
+    assert stats[0].median_ms_per_char == pytest.approx(200)
+    rendered = voice_ui.stats_markdown(stats, read)
+    assert "うち再生成" in rendered and "通常・再生成" in rendered
+
+
+def test_collect_synth_stats_reports_invalid_regeneration_log(tmp_path):
+    write_timeline(tmp_path, "saved", [synth("http://e:1", 0, 1)])
+    directory = tmp_path / "sessions" / "audio" / "saved" / "regeneration"
+    directory.mkdir()
+    (directory / "broken.jsonl").write_text("{broken", encoding="utf-8")
+    assert "合成実績を読み取れません" in voice_ui.stats_text(tmp_path, 30)
+
+
 def test_collect_synth_stats_without_sessions(tmp_path):
     assert collect_synth_stats(tmp_path) == ([], 0)
     assert "記録がありません" in voice_ui.stats_markdown([], 0)

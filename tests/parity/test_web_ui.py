@@ -612,7 +612,8 @@ def test_resume_infers_voice_only_when_not_saved(studio_root: Path, monkeypatch)
 
 
 @pytest.mark.parametrize("force", [False, True])
-def test_session_regeneration_shows_live_timeline(studio_root: Path, monkeypatch, force: bool) -> None:
+@pytest.mark.parametrize("recorded", [False, True])
+def test_session_regeneration_shows_live_timeline(studio_root: Path, monkeypatch, force: bool, recorded: bool) -> None:
     import io
     import socket
     import threading
@@ -638,8 +639,11 @@ def test_session_regeneration_shows_live_timeline(studio_root: Path, monkeypatch
          "talent_id": "solo_bot", "text": "回答"},
         {"kind": "end", "t": 3},
     ]
-    (session_dir / f"{session_id}.jsonl").write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
-    (audio / "timeline.jsonl").write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
+    session_log = session_dir / f"{session_id}.jsonl"
+    session_log.write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
+    original_log = session_log.read_bytes()
+    if recorded:
+        (audio / "timeline.jsonl").write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
     (studio_root / "organizations" / "solo" / "voice_mapping.json").write_text(
         json.dumps({"solo_bot": {"speaker": 1}}), encoding="utf-8"
     )
@@ -648,8 +652,10 @@ def test_session_regeneration_shows_live_timeline(studio_root: Path, monkeypatch
         wav.setparams((1, 2, 10, 0, "NONE", "not compressed"))
         wav.writeframes(b"\x01\x00" * 4)
     if force:
-        (audio / "u01_user.wav").write_bytes(buffer.getvalue())
-        (audio / "01_solo_bot.wav").write_bytes(buffer.getvalue())
+        wav_dir = audio if recorded else audio / "reconstructed"
+        wav_dir.mkdir(exist_ok=True)
+        (wav_dir / "u01_user.wav").write_bytes(buffer.getvalue())
+        (wav_dir / "01_solo_bot.wav").write_bytes(buffer.getvalue())
     entered, release = threading.Event(), threading.Event()
 
     def synthesize(*_args):
@@ -670,7 +676,7 @@ def test_session_regeneration_shows_live_timeline(studio_root: Path, monkeypatch
     demo = web.build_ui(studio_root, cli_org="solo", voicevox_url="http://voice.test:50021")
     try:
         demo.launch(server_name="127.0.0.1", server_port=port, prevent_thread_lock=True, quiet=True,
-                    css=web.STUDIO_WEB_CSS, head=web.STUDIO_HEAD)
+                    css=web.STUDIO_WEB_CSS, head=web.STUDIO_HEAD, allowed_paths=[str(session_dir / "audio")])
         web.mount_timeline_route(demo.app, studio_root)
         with sync_playwright() as playwright:
             if not Path(playwright.chromium.executable_path).is_file():
@@ -705,7 +711,24 @@ def test_session_regeneration_shows_live_timeline(studio_root: Path, monkeypatch
                 assert page.request.get(f"http://127.0.0.1:{port}{url}").status == 200
                 release.set()
                 page.frame_locator("#studio-session-timing iframe").locator("body:not(.live)").wait_for(timeout=15000)
+                frame = page.locator("#studio-session-timing iframe").element_handle().content_frame()
+                assert frame is not None
+                if not recorded:
+                    assert "実際のタイミング記録がない" in frame.locator("#warning").inner_text()
+                    assert frame.evaluate("DATA.playback.plays.map(p => p.file)") == ["u01_user.wav", "01_solo_bot.wav"]
+                    base = frame.evaluate("DATA.base")
+                    assert page.request.get(f"http://127.0.0.1:{port}{base}01_solo_bot.wav").status == 200
+                    assert not (audio / "timeline.jsonl").exists()
+                assert session_log.read_bytes() == original_log
                 assert page.request.get(f"http://127.0.0.1:{port}{url}").status == 404
+                from studio.voice_stats import collect_synth_stats
+
+                runs = list((audio / "regeneration").glob("*.jsonl"))
+                assert len(runs) == 1
+                events = [json.loads(line) for line in runs[0].read_text(encoding="utf-8").splitlines()]
+                assert any(event["kind"] == "synth" and not event["failed"] for event in events)
+                stats, _ = collect_synth_stats(studio_root)
+                assert sum(stat.regenerated for stat in stats) >= 1
             finally:
                 release.set()
                 browser.close()
@@ -749,7 +772,7 @@ def test_session_timing_replay_can_be_scrolled_into_view(studio_root: Path, monk
             return []
 
     monkeypatch.setattr(web, "engine_monitor", lambda _urls: Monitor())
-    monkeypatch.setattr("studio.sessions_ui.missing_audio_files", lambda *_args: [])
+    monkeypatch.setattr("studio.sessions_ui.missing_audio_files", lambda *_args, **_kwargs: [])
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]

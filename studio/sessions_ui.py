@@ -381,9 +381,9 @@ def build_sessions_tab(root: Path, handles: SessionsHandles, _demo: gr.Blocks) -
             return
         notice = ""
         try:
-            if force or missing_audio_files(root, session_id):
+            if force or missing_audio_files(root, session_id, allow_unrecorded=True):
                 urls = parse_voicevox_urls(web_session.voicevox_url)
-                names = replay_data(root, session_id)["names"]
+                names = replay_data(root, session_id, allow_unrecorded=True)["names"]
                 progress = RegenerationTimeline()
                 token = register_regeneration_timeline(progress)
                 try:
@@ -391,14 +391,16 @@ def build_sessions_tab(root: Path, handles: SessionsHandles, _demo: gr.Blocks) -
                         gr.update(value=regeneration_iframe_html(token, urls, names), visible=True),
                         "音声を作り直しています…（長いセッションでは 1〜2 分かかることがあります）",
                     )
-                    notice = regenerate_audio(root, session_id, urls=urls, force=force, progress=progress).message
+                    notice = regenerate_audio(
+                        root, session_id, urls=urls, force=force, progress=progress, allow_unrecorded=True,
+                    ).message
                 finally:
                     unregister_regeneration_timeline(token)
-            html = replay_iframe_html(root, session_id)
-        except FileNotFoundError:
+            html = replay_iframe_html(root, session_id, allow_unrecorded=True)
+        except FileNotFoundError as exc:
             yield (
                 gr.update(value="", visible=False),
-                "このセッションにはタイミングの記録がありません（読み上げを有効にしたセッションのみ記録されます）",
+                str(exc),
             )
             return
         yield gr.update(value=html, visible=True), notice

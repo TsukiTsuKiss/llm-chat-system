@@ -21,6 +21,25 @@ TIMELINE_FILE = "timeline.jsonl"
 REPLAY_FILE = "replay.html"
 _TEMPLATE = Path(__file__).with_name("voice_replay.html")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+RECONSTRUCTED_AUDIO_DIR = "reconstructed"
+
+
+def replay_audio_dir(root: Path, session_id: str, data: dict[str, Any]) -> Path:
+    audio_root = (Path(root) / "sessions" / "audio").resolve()
+    session_dir = audio_root / session_id
+    directory = session_dir / data.get("audio_subdir", "")
+    if not session_dir.resolve().is_relative_to(audio_root) or not directory.resolve().is_relative_to(session_dir.resolve()):
+        raise ValueError("音声ディレクトリがセッション外を指しています")
+    return directory
+
+
+def replay_audio_file(directory: Path, filename: str) -> Path:
+    if not filename or Path(filename).name != filename or not filename.endswith(".wav"):
+        raise ValueError(f"不正な音声ファイル名: {filename!r}")
+    path = directory / filename
+    if path.resolve().parent != directory.resolve():
+        raise ValueError(f"音声ファイルがセッション外を指しています: {filename}")
+    return path
 
 
 class RegenerationTimeline:
@@ -573,12 +592,111 @@ def _backfill_utterance_text(root: Path, session_id: str, events: list[dict[str,
     return [*events, *extra]
 
 
-def replay_data(root: Path, session_id: str, *, base: str = "") -> dict[str, Any]:
+def _replay_from_session(root: Path, session_id: str, *, base: str) -> dict[str, Any]:
+    from studio.session_report import read_jsonl, session_log_path
+    from studio.voice import (
+        USER_VOICE_ID, USER_VOICE_LABEL, _safe_duration, clean_for_speech,
+        load_voice_mapping, load_voice_roles, resolve_voice_entry,
+    )
+
+    if not _SESSION_ID_RE.fullmatch(session_id):
+        raise ValueError("セッションIDが不正です")
+    path = session_log_path(root, session_id)
+    if not path.is_file():
+        raise FileNotFoundError(f"セッション記録がありません: {session_id}")
+    records = read_jsonl(path)
+    meta = next((record for record in records if record.get("type") == "session_meta"), {})
+    org = meta.get("organization")
+    if not isinstance(org, str) or not org:
+        raise ValueError("セッションの組織を特定できません")
+    mapping = load_voice_mapping(root, org)
+    roles = load_voice_roles(root, org)
+    audio_dir = replay_audio_dir(root, session_id, {"audio_subdir": RECONSTRUCTED_AUDIO_DIR})
+    names = dict(meta.get("talents") or {})
+    names.setdefault(USER_VOICE_ID, USER_VOICE_LABEL)
+    events: list[dict[str, Any]] = []
+    cursor = 0.0
+    turn = user_count = step_count = 0
+    missing_slots = False
+    missing_voices: set[str] = set()
+    invalid_wavs: list[str] = []
+
+    def utterance(filename: str, talent: str, text: str, *, text_only: bool = False, **extra: Any) -> None:
+        nonlocal cursor
+        stamp = round(cursor, 3)
+        event: dict[str, Any] = {
+            "kind": "utterance_text", "t": stamp, "turn": turn, "file": filename,
+            "talent_id": talent, "text": text, **extra,
+        }
+        if text_only:
+            event["text_only"] = True
+        events.append(event)
+        wav = replay_audio_file(audio_dir, filename)
+        duration = _safe_duration(wav) if not text_only and wav.is_file() else 0.0
+        if not text_only and wav.is_file() and duration <= 0:
+            invalid_wavs.append(filename)
+        if duration > 0:
+            events.append({"kind": "utterance", "t": stamp, "file": filename, "duration": duration})
+            events.append({"kind": "play_start", "t": stamp, "file": filename})
+            events.append({"kind": "play_stop", "t": round(stamp + duration, 3), "file": filename})
+        cursor += duration + _USER_PLAY_GAP
+
+    for record in records:
+        if record.get("type") == "user_input":
+            turn += 1
+            user_count += 1
+            text = clean_for_speech(str(record.get("text") or ""), strip_backstage=False)
+            events.append({"kind": "turn_start", "t": round(cursor, 3), "turn": turn, "estimated": True})
+            utterance(f"u{user_count:02d}_{USER_VOICE_ID}.wav", USER_VOICE_ID, text, text_only=not text)
+        elif record.get("type") == "step":
+            talent = str(record.get("talent_id") or "")
+            if not talent or Path(talent).name != talent or talent in (".", "..") or "\\" in talent:
+                raise ValueError("セッションの回答に不正な人材IDがあります")
+            step_count += 1
+            text = str(record.get("text") or "")
+            action = str(record.get("action") or "")
+            slot = str(record.get("slot") or "")
+            if roles and not slot:
+                missing_slots = True
+            events.append({"kind": "step_done", "t": round(cursor, 3), "turn": turn,
+                           "talent_id": talent, "name": names.get(talent, talent), "synthetic": True})
+            entry = mapping.get(talent)
+            if entry is None and text.strip():
+                missing_voices.add(talent)
+            when = entry.get("when_action") if entry else None
+            shown = clean_for_speech(text, strip_backstage=not when)
+            if entry is not None and (not when or when in action) and shown:
+                _, variant = resolve_voice_entry(entry, action, slot, roles)
+                utterance(f"{step_count:02d}_{talent}.wav", talent, shown, slot=slot, variant=variant)
+            else:
+                utterance(f"text{turn}_{step_count}_{talent}.wav", talent, text, text_only=True)
+    if not events:
+        raise FileNotFoundError("読み上げる会話がセッションにありません")
+    events.append({"kind": "end", "t": round(cursor, 3)})
+    warnings = ["実際のタイミング記録がないため、会話順と生成音声の長さから再生時刻を作成しています。"]
+    if missing_slots:
+        warnings.append("役割の記録がない回答は、役割別の声設定を再現できません。")
+    if missing_voices:
+        warnings.append("声設定がない、または読み上げ対象外の回答は音声を作成しません: " + ", ".join(sorted(missing_voices)))
+    if invalid_wavs:
+        warnings.append("再生できない音声があります。音声を作り直してください: " + ", ".join(invalid_wavs))
+    return {
+        "session_id": session_id,
+        "title": " / ".join(part for part in (org, meta.get("workflow")) if part),
+        "organization": org, "names": names, "events": events,
+        "step_matches": match_replay_steps(records, events), "playback": playback_model(events),
+        "warnings": warnings, "base": base, "audio_subdir": RECONSTRUCTED_AUDIO_DIR,
+    }
+
+
+def replay_data(root: Path, session_id: str, *, base: str = "", allow_unrecorded: bool = False) -> dict[str, Any]:
     from studio.session_report import read_jsonl, read_session_meta, session_log_path
 
     audio_dir = Path(root) / "sessions" / "audio" / session_id
     events = read_jsonl(audio_dir / TIMELINE_FILE)
     if not events:
+        if allow_unrecorded and not (audio_dir / TIMELINE_FILE).exists():
+            return _replay_from_session(root, session_id, base=base)
         raise FileNotFoundError(f"{audio_dir / TIMELINE_FILE} がありません（読み上げを有効にしたセッションのみ記録されます）")
     meta = read_session_meta(session_log_path(root, session_id)) or {}
     title = " / ".join(part for part in (meta.get("organization"), meta.get("workflow")) if part)
@@ -639,10 +757,12 @@ def _iframe(page: str, height: int) -> str:
     )
 
 
-def replay_iframe_html(root: Path, session_id: str, *, compact: bool = False) -> str:
+def replay_iframe_html(
+    root: Path, session_id: str, *, compact: bool = False, allow_unrecorded: bool = False,
+) -> str:
     """保存済みセッションの再生ページを、Gradio のファイル配信で wav を読む iframe（srcdoc）にする。"""
-    audio_dir = Path(root) / "sessions" / "audio" / session_id
-    data = replay_data(root, session_id, base=gradio_file_base(audio_dir))
+    data = replay_data(root, session_id, allow_unrecorded=allow_unrecorded)
+    data["base"] = gradio_file_base(replay_audio_dir(root, session_id, data))
     data["embedded"] = compact
     data["fit_height"] = not compact
     return _iframe(_render_page(data), 400 if compact else 640)

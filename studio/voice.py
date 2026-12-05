@@ -23,6 +23,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from types import TracebackType
 from typing import Any, Callable
 
 try:
@@ -489,6 +490,37 @@ def engine_available(base_url: str = DEFAULT_BASE_URL) -> bool:
         return False
 
 
+@dataclass
+class EngineLease:
+    url: str
+    pool: EnginePool
+    retired: bool = False
+
+    def __enter__(self) -> EngineLease:
+        return self
+
+    def __exit__(
+        self, _exc_type: type[BaseException] | None, _exc: BaseException | None, _traceback: TracebackType | None,
+    ) -> None:
+        if not self.retired:
+            self.pool.add(self.url)
+
+
+class EnginePool:
+    """空いた ENGINE を1件ずつ貸し出し、使用後に戻す。"""
+
+    def __init__(self, urls: Sequence[str]) -> None:
+        self._idle: queue.Queue[str] = queue.Queue()
+        for url in dict.fromkeys(urls):
+            self._idle.put(url)
+
+    def add(self, url: str) -> None:
+        self._idle.put(url)
+
+    def lease(self, timeout: float | None = None) -> EngineLease:
+        return EngineLease(self._idle.get(timeout=timeout), self)
+
+
 class EngineMonitor:
     """ENGINE ごとの状態（off=未検出 / idle=待機 / busy=合成中）。定期的に /version で死活を確認する。"""
 
@@ -731,13 +763,11 @@ class VoiceReader:
         self._mapping = mapping
         self._roles = roles or {}
         self._dictionary = dictionary or {}
-        urls = [base_url] if isinstance(base_url, str) else list(base_url)
-        self._idle_engines: queue.Queue[str] = queue.Queue()
-        for url in urls:
-            self._idle_engines.put(url)
+        urls = list(dict.fromkeys([base_url] if isinstance(base_url, str) else base_url))
+        self._engine_pool = EnginePool(urls)
         self._alive_engines = len(urls)
         self._monitor = monitor
-        self._removed: set[str] = set(standby)
+        self._removed: set[str] = set(standby) - set(urls)
         self._engine_lock = threading.Lock()
         self._player = None if winsound is not None else _find_player()
         self._play = play and (winsound is not None or self._player is not None)
@@ -955,52 +985,55 @@ class VoiceReader:
         while not self._failed:
             self._revive_engines()
             try:
-                url = self._idle_engines.get(timeout=1)
+                lease = self._engine_pool.lease(timeout=1)
             except queue.Empty:
                 continue
-            self._set_busy(url, True)
-            began = self.timeline.now()
-            self.timeline.add("synth_start", t=began, engine=url, file=file, chars=len(chunk), **self._engine_extra(url))
-            self._notify_progress("synth_start", file, text=chunk, engine=url)
-            try:
+            with lease:
+                url = lease.url
+                self._set_busy(url, True)
+                began = self.timeline.now()
+                self.timeline.add("synth_start", t=began, engine=url, file=file, chars=len(chunk), **self._engine_extra(url))
+                self._notify_progress("synth_start", file, text=chunk, engine=url)
                 try:
-                    wav = synthesize(chunk, entry, url)
-                finally:
-                    self._notify_progress("synth_stop", file, engine=url)
-            except urllib.error.HTTPError as exc:
+                    try:
+                        wav = synthesize(chunk, entry, url)
+                    finally:
+                        self._notify_progress("synth_stop", file, engine=url)
+                except urllib.error.HTTPError as exc:
+                    if self._cancelled.is_set():
+                        lease.retired = True
+                        self._set_busy(url, False)
+                        return None
+                    self._log_synth(began, url, file, len(chunk), failed=True)
+                    self._set_busy(url, False)
+                    print(f"[voice] 合成に失敗したため一部を飛ばします: {exc}", file=sys.stderr)
+                    return None
+                except OSError as exc:
+                    lease.retired = True
+                    if self._cancelled.is_set():
+                        self._set_busy(url, False)
+                        return None
+                    self._log_synth(began, url, file, len(chunk), failed=True)
+                    self._set_busy(url, False)
+                    if self._monitor is not None:
+                        self._monitor.mark_off(url)
+                    with self._engine_lock:
+                        self._alive_engines -= 1
+                        self._removed.add(url)
+                        remaining = self._alive_engines
+                    if remaining == 0:
+                        self._failed = True
+                        print(f"[voice] VOICEVOX に接続できないため読み上げを中止します: {exc}", file=sys.stderr)
+                        return None
+                    print(f"[voice] {url} に接続できないため、この ENGINE を外して続けます: {exc}", file=sys.stderr)
+                    continue
                 if self._cancelled.is_set():
+                    lease.retired = True
                     self._set_busy(url, False)
                     return None
-                self._log_synth(began, url, file, len(chunk), failed=True)
+                self._log_synth(began, url, file, len(chunk))
                 self._set_busy(url, False)
-                self._idle_engines.put(url)
-                print(f"[voice] 合成に失敗したため一部を飛ばします: {exc}", file=sys.stderr)
-                return None
-            except OSError as exc:
-                if self._cancelled.is_set():
-                    self._set_busy(url, False)
-                    return None
-                self._log_synth(began, url, file, len(chunk), failed=True)
-                self._set_busy(url, False)
-                if self._monitor is not None:
-                    self._monitor.mark_off(url)
-                with self._engine_lock:
-                    self._alive_engines -= 1
-                    self._removed.add(url)
-                    remaining = self._alive_engines
-                if remaining == 0:
-                    self._failed = True
-                    print(f"[voice] VOICEVOX に接続できないため読み上げを中止します: {exc}", file=sys.stderr)
-                    return None
-                print(f"[voice] {url} に接続できないため、この ENGINE を外して続けます: {exc}", file=sys.stderr)
-                continue
-            if self._cancelled.is_set():
-                self._set_busy(url, False)
-                return None
-            self._log_synth(began, url, file, len(chunk))
-            self._set_busy(url, False)
-            self._idle_engines.put(url)
-            return wav
+                return wav
         return None
 
     def _log_synth(self, began: float, url: str, file: str, chars: int, *, failed: bool = False) -> None:
@@ -1026,7 +1059,7 @@ class VoiceReader:
             for url in [u for u in self._removed if self._monitor.is_alive(u)]:
                 self._removed.discard(url)
                 self._alive_engines += 1
-                self._idle_engines.put(url)
+                self._engine_pool.add(url)
 
     def _playback_loop(self) -> None:
         while (job := self._playback.get()) is not None:

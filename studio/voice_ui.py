@@ -95,22 +95,25 @@ def stats_markdown(stats: list[EngineStat], read_sessions: int) -> str:
     if not stats:
         return "_合成の記録がありません（読み上げたセッションがまだありません）_"
     lines = [
-        f"新しい順に {read_sessions} セッションを集計（失敗した合成は中央値に含めません）。",
+        f"最近合成が記録された {read_sessions} セッションを集計（通常・再生成を含み、失敗は中央値に含めません）。",
         "",
-        "| ENGINE | 合成数 | 失敗 | セッション数 | 中央値(秒) | 1文字(ms) |",
-        "|---|---|---|---|---|---|",
+        "| ENGINE | 合成数（成功） | うち再生成（成功） | 失敗 | セッション数 | 中央値(秒) | 1文字(ms) |",
+        "|---|---|---|---|---|---|---|",
     ]
     for stat in stats:
         median = "-" if stat.median_sec is None else f"{stat.median_sec:.2f}"
         per_char = "-" if stat.median_ms_per_char is None else f"{stat.median_ms_per_char:.1f}"
-        lines.append(f"| {_cell(stat.name)} | {stat.calls} | {stat.failed} | {stat.sessions} | {median} | {per_char} |")
+        lines.append(f"| {_cell(stat.name)} | {stat.calls} | {stat.regenerated} | {stat.failed} | {stat.sessions} | {median} | {per_char} |")
     if any(s.with_chars < s.calls for s in stats):
         lines += ["", "1 文字あたりは、文字数を記録したセッション以降のみ。古い記録は含みません。"]
     return "\n".join(lines)
 
 
 def stats_text(root: Path, recent: Any) -> str:
-    stats, read_sessions = collect_synth_stats(root, engine_names_by_url(root), recent_sessions=int(recent or 30))
+    try:
+        stats, read_sessions = collect_synth_stats(root, engine_names_by_url(root), recent_sessions=int(recent or 30))
+    except (OSError, ValueError) as exc:
+        return f"❌ 合成実績を読み取れません: {exc}"
     return stats_markdown(stats, read_sessions)
 
 
@@ -377,9 +380,9 @@ def build_voice_tab(root: Path, states: StatesGetter, _demo: gr.Blocks) -> None:
                 refresh_results_btn = gr.Button("一覧更新", **_ACTION_BTN)
 
         gr.Markdown("### 過去セッションの速さ")
-        gr.Markdown("読み上げたセッションの記録（`sessions/audio/*/timeline.jsonl`）から、ENGINE ごとの合成の速さを集計します。")
+        gr.Markdown("通常の読み上げと音声の再生成の記録から、ENGINE ごとの合成の速さを集計します。")
         with gr.Row():
-            recent = gr.Number(label="集計するセッション数（新しい順）", value=30, minimum=1, precision=0, scale=3)
+            recent = gr.Number(label="集計するセッション数（最近の合成順）", value=30, minimum=1, precision=0, scale=3)
             refresh_stats_btn = gr.Button("集計を更新", **_ACTION_BTN)
         stats_md = gr.Markdown("_このタブを開くと表示します_")
 

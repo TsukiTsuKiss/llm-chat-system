@@ -1557,6 +1557,100 @@ def _regen_session(tmp_path: Path) -> Path:
     return audio_dir
 
 
+def test_unrecorded_session_reconstructs_audio_and_reuses_it(tmp_path: Path, monkeypatch):
+    from threading import Event
+    from studio.terminal_replay import load_replay
+    from studio.voice_regen import missing_audio_files, regenerate_audio
+    from studio.voice_stats import collect_synth_stats
+    from studio.voice_timeline import replay_data, replay_iframe_html
+
+    org = tmp_path / "organizations" / "org"
+    org.mkdir(parents=True)
+    (org / "voice_mapping.json").write_text(json.dumps({
+        "a": {"speaker": 1, "variants": [{"when_action": "判定", "speaker": 9}]},
+        "b": {"speaker": 2, "when_action": "読む"},
+        "_roles": {"moderator": {"speed": 0.8}},
+    }), encoding="utf-8")
+    (tmp_path / "voice_dictionary.json").write_text(json.dumps({"株探": "カブタン"}), encoding="utf-8")
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    records = [
+        {"type": "session_meta", "organization": "org", "talents": {"a": "A", "b": "B", "c": "C"}},
+        {"type": "user_input", "text": "質問"},
+        {"type": "step", "talent_id": "a", "action": "判定", "slot": "moderator", "text": "**株探**"},
+        {"type": "step", "talent_id": "b", "action": "休み", "text": "非対象"},
+        {"type": "step", "talent_id": "c", "text": "声なし"},
+        {"type": "user_input", "text": "次"},
+        {"type": "step", "talent_id": "a", "action": "通常", "text": "回答"},
+        {"type": "step", "talent_id": "b", "action": "読む", "text": "最後"},
+        {"type": "step", "talent_id": "a", "text": ""},
+    ]
+    log = sessions / "saved.jsonl"
+    log.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records), encoding="utf-8")
+    original = log.read_bytes()
+    audio = sessions / "audio" / "saved"
+    audio.mkdir(parents=True)
+    (audio / "01_a.wav").write_bytes(b"existing unrelated audio")
+    expected = ["u01_user.wav", "01_a.wav", "u02_user.wav", "04_a.wav", "05_b.wav"]
+    assert missing_audio_files(tmp_path, "saved", allow_unrecorded=True) == expected
+
+    cancelled = Event()
+    cancelled.set()
+    assert "中止" in regenerate_audio(
+        tmp_path, "saved", urls=["http://e1"], cancel=cancelled, allow_unrecorded=True,
+    ).message
+    monkeypatch.setattr(voice, "engine_available", lambda _url: False)
+    assert "接続できない" in regenerate_audio(
+        tmp_path, "saved", urls=["http://e1"], allow_unrecorded=True,
+    ).message
+    assert missing_audio_files(tmp_path, "saved", allow_unrecorded=True) == expected
+
+    calls = {}
+    failing = True
+    def fake(text, entry, _url):
+        calls[text] = dict(entry)
+        if failing and text == "回答":
+            raise OSError("合成失敗")
+        return _wav(b"\x01\x00" * 2400)
+
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "synthesize", fake)
+    result = regenerate_audio(tmp_path, "saved", urls=["http://e1"], allow_unrecorded=True)
+    assert result.created == [filename for filename in expected if filename != "04_a.wav"]
+    assert result.failed == ["04_a.wav"]
+    assert missing_audio_files(tmp_path, "saved", allow_unrecorded=True) == ["04_a.wav"]
+    failing = False
+    assert regenerate_audio(tmp_path, "saved", urls=["http://e1"], allow_unrecorded=True).created == ["04_a.wav"]
+    assert calls["カブタン"]["speaker"] == 9 and calls["カブタン"]["speed"] == 0.8
+    assert calls["回答"]["speaker"] == 1 and calls["最後"]["speaker"] == 2
+    assert calls["質問"]["speaker"] == 8
+    assert "非対象" not in calls and "声なし" not in calls
+    assert not missing_audio_files(tmp_path, "saved", allow_unrecorded=True)
+    assert (audio / "01_a.wav").read_bytes() == b"existing unrelated audio"
+    assert not (audio / "timeline.jsonl").exists() and log.read_bytes() == original
+    data = replay_data(tmp_path, "saved", allow_unrecorded=True)
+    assert [p["file"] for p in data["playback"]["plays"]] == expected
+    assert any("実際のタイミング記録がない" in w for w in data["warnings"])
+    assert any("役割の記録がない" in w for w in data["warnings"])
+    assert any("声設定がない" in w for w in data["warnings"])
+    plan = load_replay(tmp_path, "saved")
+    assert [p.file for p in plan.plays] == expected
+    assert [t.text for t in plan.texts] == ["質問", "**株探**", "非対象", "声なし", "次", "回答", "最後", ""]
+    assert plan.jump(0, 1) == pytest.approx(data["playback"]["plays"][1]["start"])
+    assert "reconstructed/" in replay_iframe_html(tmp_path, "saved", allow_unrecorded=True)
+    stats, count = collect_synth_stats(tmp_path)
+    assert count == 1 and sum(stat.regenerated for stat in stats) == 5
+    assert sum(stat.failed for stat in stats) == 1
+
+    calls.clear()
+    assert not regenerate_audio(tmp_path, "saved", urls=["http://e1"], allow_unrecorded=True).created
+    assert not calls
+    result = regenerate_audio(tmp_path, "saved", urls=["http://e1"], force=True, allow_unrecorded=True)
+    assert result.created == expected and len(calls) == 5
+    assert (audio / "01_a.wav").read_bytes() == b"existing unrelated audio"
+    assert not (audio / "timeline.jsonl").exists() and log.read_bytes() == original
+
+
 def test_regenerate_audio_creates_only_missing_files(tmp_path: Path, monkeypatch):
     from studio.voice_regen import missing_audio_files, regenerate_audio
 
@@ -1646,6 +1740,192 @@ def test_regeneration_timeline_records_real_concurrent_synthesis(tmp_path: Path,
     assert len(starts) == 2 and starts.keys() == done.keys()
     assert all(done[job]["end"] >= start["t"] and not done[job]["failed"] for job, start in starts.items())
     assert len(result.created) == 2 and (audio / "timeline.jsonl").read_bytes() == original
+
+
+def test_regeneration_saves_each_run_and_aggregates_measurements(tmp_path: Path, monkeypatch):
+    from datetime import datetime
+    from studio.voice_regen import regenerate_audio
+    from studio.voice_stats import REGENERATION_DIR, collect_synth_stats
+
+    audio = _regen_session(tmp_path)
+    original = (audio / "timeline.jsonl").read_bytes()
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "engine_names_by_url", lambda _root: {"http://e1": "engine-one"})
+    monkeypatch.setattr(voice, "split_for_speech", lambda _text: ["first", "second"])
+
+    def synthesize(text, *_args):
+        if text == "second":
+            raise OSError("test failure")
+        return _wav(b"\x01\x00")
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    for _ in range(2):
+        result = regenerate_audio(tmp_path, "r1", urls=["http://e1"], force=True)
+        assert len(result.failed) == 2 and not result.log_error
+    paths = sorted((audio / REGENERATION_DIR).glob("*.jsonl"))
+    assert len(paths) == 2
+    for path in paths:
+        contents = path.read_text(encoding="utf-8")
+        assert "first" not in contents and "second" not in contents
+        events = [json.loads(line) for line in contents.splitlines()]
+        assert events[0]["kind"] == "regeneration_start" and events[0]["force"]
+        assert events[-1] == {"kind": "regeneration_end", "cancelled": False}
+        synths = [event for event in events if event["kind"] == "synth"]
+        assert len(synths) == 4 and sum(event["failed"] for event in synths) == 2
+        assert all(event["engine_name"] == "engine-one" and event["engine"] == "http://e1" for event in synths)
+        assert all(event["end"] >= event["t"] and event["chars"] in (5, 6) for event in synths)
+        assert all(datetime.fromisoformat(event["started_at"]).utcoffset() is not None for event in synths)
+    assert (audio / "timeline.jsonl").read_bytes() == original
+    stats, count = collect_synth_stats(tmp_path)
+    assert count == 1
+    stat = next(stat for stat in stats if stat.name == "engine-one")
+    assert stat.calls == stat.regenerated == stat.with_chars == 4 and stat.failed == 4
+
+
+@pytest.mark.parametrize("fail_mode", ["x", "a"])
+def test_regeneration_reports_measurement_write_error(tmp_path: Path, monkeypatch, fail_mode):
+    from studio.voice_regen import regenerate_audio
+    from studio.voice_stats import REGENERATION_DIR
+
+    audio = _regen_session(tmp_path)
+    original_open = Path.open
+
+    def failing_open(path, mode="r", *args, **kwargs):
+        if path.parent.name == REGENERATION_DIR and mode == fail_mode:
+            raise OSError("measurement disk error")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", failing_open)
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "synthesize", lambda *_args: _wav(b"\x01\x00"))
+    result = regenerate_audio(tmp_path, "r1", urls=["http://e1"])
+    assert len(result.created) == 2 and (audio / "01_a.wav").is_file()
+    assert "measurement disk error" in result.log_error and result.log_error in result.message
+
+
+@pytest.mark.parametrize("regenerate", [False, True])
+def test_synthesis_assigns_next_chunk_to_free_engine(tmp_path: Path, monkeypatch, regenerate):
+    import threading
+    from studio.voice_regen import regenerate_audio
+
+    slow_started, release_slow, fast_finished = threading.Event(), threading.Event(), threading.Event()
+    lock = threading.Lock()
+    active = {"http://slow": 0, "http://fast": 0}
+    calls = {"http://slow": 0, "http://fast": 0}
+    overlaps = []
+    errors = []
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "split_for_speech", lambda _text: ["one", "two", "three", "four"])
+
+    def synthesize(text, _entry, url):
+        with lock:
+            active[url] += 1
+            calls[url] += 1
+            if active[url] > 1:
+                overlaps.append(url)
+        try:
+            if url == "http://slow":
+                slow_started.set()
+                assert release_slow.wait(5)
+            else:
+                assert slow_started.wait(5)
+                with lock:
+                    if calls[url] >= 3:
+                        fast_finished.set()
+            return _wav(bytes([{"one": 1, "two": 2, "three": 3, "four": 4}[text], 0]))
+        finally:
+            with lock:
+                active[url] -= 1
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    if regenerate:
+        _regen_session(tmp_path)
+
+    def run():
+        try:
+            if regenerate:
+                result = regenerate_audio(tmp_path, "r1", urls=["http://slow", "http://fast"])
+                assert not result.failed and len(result.created) == 2
+            else:
+                reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=False,
+                                     base_url=["http://slow", "http://fast"])
+                reader.begin_session("live")
+                reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": "test"}))
+                reader.close()
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert slow_started.wait(5)
+        assert fast_finished.wait(3), "空いている ENGINE に後続の文が割り振られません"
+        with lock:
+            assert calls["http://slow"] == 1
+            assert not overlaps
+    finally:
+        release_slow.set()
+        worker.join(timeout=10)
+    assert not worker.is_alive() and not errors
+    assert not overlaps
+    wav_path = tmp_path / "sessions" / "audio" / ("r1" if regenerate else "live") / "01_a.wav"
+    with wave.open(str(wav_path), "rb") as wav:
+        assert wav.readframes(wav.getnframes()) == b"\x01\x00\x02\x00\x03\x00\x04\x00"
+
+
+@pytest.mark.parametrize("regenerate", [False, True])
+def test_synthesis_deduplicates_engine_urls(tmp_path: Path, monkeypatch, regenerate):
+    import threading
+    from studio.voice_regen import regenerate_audio
+
+    entered, release, overlap = threading.Event(), threading.Event(), threading.Event()
+    lock = threading.Lock()
+    active = 0
+    errors = []
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "split_for_speech", lambda _text: ["one", "two"])
+
+    def synthesize(_text, _entry, _url):
+        nonlocal active
+        with lock:
+            active += 1
+            if active > 1:
+                overlap.set()
+        try:
+            entered.set()
+            assert release.wait(5)
+            return _wav(b"\x01\x00")
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    if regenerate:
+        _regen_session(tmp_path)
+
+    def run():
+        try:
+            if regenerate:
+                result = regenerate_audio(tmp_path, "r1", urls=["http://engine", "http://engine"])
+                assert not result.failed
+            else:
+                reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=False,
+                                     base_url=["http://engine", "http://engine"])
+                reader.begin_session("live")
+                reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": "test"}))
+                reader.close()
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert entered.wait(5)
+        assert not overlap.wait(0.2)
+    finally:
+        release.set()
+        worker.join(timeout=10)
+    assert not worker.is_alive() and not errors and not overlap.is_set()
 
 
 def test_regeneration_web_timeline_keeps_overlapping_jobs_separate():
@@ -1754,6 +2034,11 @@ def test_regenerate_audio_cancels_queued_jobs(tmp_path: Path, monkeypatch):
     assert "中止" in results[0].message
     assert not (audio_dir / "01_a.wav").exists()
     assert not (audio_dir / "02_a.wav").exists()
+    paths = list((audio_dir / "regeneration").glob("*.jsonl"))
+    assert len(paths) == 1
+    events = [json.loads(line) for line in paths[0].read_text(encoding="utf-8").splitlines()]
+    assert len([event for event in events if event["kind"] == "synth"]) == 1
+    assert events[-1] == {"kind": "regeneration_end", "cancelled": True}
 
 
 def test_voice_cleanup_deletes_only_regenerable_old_wavs(tmp_path: Path):
