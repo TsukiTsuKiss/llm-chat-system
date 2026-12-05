@@ -398,7 +398,8 @@ def open_timing_replay(d: Demo, timeout_s: int = 180) -> None:
     deadline = time.time() + timeout_s
     clicked_at = 0.0
     while time.time() < deadline:
-        if iframe.count() and iframe.first.is_visible():
+        if (iframe.count() and iframe.first.is_visible()
+                and page.frame_locator("#studio-session-timing iframe").locator("body:not(.live)").count()):
             return
         if time.time() - clicked_at > 8 and "作り直しています" not in panel.inner_text():
             button.click()
@@ -471,6 +472,11 @@ def scene_session(d: Demo, args) -> None:
         page.locator("#studio-session-timing iframe").scroll_into_view_if_needed()
         d.wait(5.0)
         message.scroll_into_view_if_needed()
+        d.caption("音声を作り直して再生: 既存音声を上書きし、合成中は ENGINE ごとの進捗を表示します", 2.5)
+        page.get_by_role("button", name="音声を作り直して再生").click()
+        d.wait(1.0)
+        page.locator("#studio-session-timing iframe").scroll_into_view_if_needed()
+        d.wait(5.0)
     d.caption("", 0.1)
 
 
@@ -767,7 +773,7 @@ def scene_voice(d: Demo, args) -> None:
     if candidates.count() == 0:
         d.caption("今回は新しい誤読候補がありませんでした", 3.0)
     else:
-        d.caption("候補は未承認の辞書に入ります。選んで「本登録」すると、組織の辞書に反映されます", 3.5)
+        d.caption("候補は未承認の辞書に入ります。1件なら読みを修正でき、選んで本登録または却下できます", 3.5)
         candidates.first.check()
         d.wait(1.5)
         page.get_by_role("button", name="選択を辞書へ本登録").click()

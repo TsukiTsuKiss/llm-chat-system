@@ -6,13 +6,17 @@ import argparse
 import curses
 import io
 import queue
+import re
 import shlex
 import threading
+import time
 import unicodedata
 import uuid
+from collections import deque
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from typing import Callable, Literal
+from urllib.parse import urlsplit
 
 from studio.call_context import CallTranscript, ContextMode, call_input, format_call_messages, returned_input
 from studio.display import format_session_end_lines, format_step_metrics_line
@@ -22,6 +26,7 @@ from studio.validation import StudioValidationError
 from studio.voice import VoiceProgress, VoiceReader
 
 HISTORY_CHARS = 100_000
+PLAYBACK_JOIN_GAP = 0.25
 UIEvent = EngineEvent | VoiceProgress
 
 # 色を付けない進行用ラベル（話者名を引き立てる）
@@ -37,6 +42,9 @@ COMMAND_HELP = (
     "  IDを省略すると一覧、直接送信はワークフローIDに -\n"
     "  引き継ぐ文脈とトピックを選び、確認して実行\n"
     "/return: 呼び出し元に戻る\n"
+    "F5 / Ctrl-T: タイムライン表示切替\n"
+    "F6 / /replay: 保存済みセッションを再生\n"
+    "タイムライン: F7/F8 縮小/拡大、Ctrl-B/F 時間移動、F11 追従\n"
     "/quit / Ctrl-Q: 終了\n"
     "PgUp / PgDn、Ctrl-P / Ctrl-N: 履歴、End: 最新へ"
 )
@@ -96,6 +104,226 @@ class Message:
         return self._lines
 
 
+@dataclass
+class TimelineSpan:
+    lane: str
+    label: str
+    start: float
+    end: float | None = None
+
+
+@dataclass
+class TimelineLine:
+    text: str
+    bars: list[tuple[int, str, int]] = field(default_factory=list)
+
+
+def timeline_engine_host(url: str) -> str:
+    try:
+        hostname = urlsplit(url).hostname
+    except ValueError:
+        return url
+    if not hostname:
+        return url
+    return f"[{hostname}]" if ":" in hostname else hostname
+
+
+@dataclass
+class TimelineViewport:
+    seconds: float | None = None
+    left: float | None = None
+
+    def interval(self, end: float) -> tuple[float, float]:
+        if self.seconds is None:
+            return 0.0, max(end, 0.001)
+        left = max(0.0, end - self.seconds) if self.left is None else min(self.left, max(0.0, end - self.seconds))
+        return left, left + self.seconds
+
+    def handle(self, key: int | str, end: float) -> bool:
+        if key == curses.KEY_F8:
+            self.seconds = max(1.0, (self.seconds if self.seconds is not None else max(end, 2.0)) / 2)
+        elif key == curses.KEY_F7:
+            if self.seconds is not None:
+                self.seconds = None if self.seconds * 2 >= end else self.seconds * 2
+                if self.seconds is None:
+                    self.left = None
+        elif key in (curses.KEY_F9, curses.KEY_F10, "\x02", "\x06"):
+            if self.seconds is not None:
+                left, _ = self.interval(end)
+                target = max(0.0, left + (-0.5 if key in (curses.KEY_F9, "\x02") else 0.5) * self.seconds)
+                self.left = None if target >= max(0.0, end - self.seconds) else target
+        elif key == curses.KEY_F11:
+            self.left = None
+        else:
+            return False
+        return True
+
+
+class TerminalTimeline:
+    def __init__(self) -> None:
+        self.started: float | None = None
+        self.spans: deque[TimelineSpan] = deque(maxlen=2000)
+        self.active: dict[str, TimelineSpan] = {}
+        self.engines: dict[str, int] = {}
+        self.parallel = False
+        self.omitted = False
+        self.last_playback_file = ""
+        self.last_playback_span: TimelineSpan | None = None
+
+    def start(self, key: str, lane: str, label: str, now: float) -> None:
+        self.stop(key, now)
+        if self.started is None:
+            self.started = now
+        span = TimelineSpan(lane, label, now)
+        if len(self.spans) == self.spans.maxlen:
+            self.omitted = True
+        self.spans.append(span)
+        self.active[key] = span
+
+    def stop(self, key: str, now: float) -> None:
+        span = self.active.pop(key, None)
+        if span is not None:
+            span.end = now
+
+    def apply(self, event: UIEvent, now: float) -> None:
+        if isinstance(event, VoiceProgress):
+            if event.kind.startswith("synth_"):
+                if event.engine not in self.engines:
+                    self.engines[event.engine] = len(self.engines) + 1
+                lane = f"合成{self.engines[event.engine]}"
+                if event.kind == "synth_start":
+                    self.start(lane, lane, event.name, now)
+                elif event.kind == "synth_stop":
+                    self.stop(lane, now)
+            elif event.kind == "play_start":
+                previous = self.last_playback_span
+                same_file = bool(event.file and event.file == self.last_playback_file)
+                if (
+                    same_file and previous is not None and previous.end is not None
+                    and 0 <= now - previous.end <= PLAYBACK_JOIN_GAP
+                    and any(span is previous for span in self.spans)
+                ):
+                    previous.end = None
+                    self.active["再生"] = previous
+                else:
+                    self.start("再生", "再生", "" if same_file else event.name, now)
+                    self.last_playback_span = self.active["再生"]
+                self.last_playback_file = event.file
+            elif event.kind == "play_stop":
+                self.stop("再生", now)
+            return
+        if event.type == "ui_voice_engines":
+            for url in event.payload["engines"]:
+                if url not in self.engines:
+                    self.engines[url] = len(self.engines) + 1
+        elif event.type == "turn_start":
+            if self.started is None:
+                self.started = now
+            self.parallel = False
+        elif event.type == "phase_start":
+            self.parallel = event.payload.get("phase_type") == "parallel"
+        elif event.type == "step_start" and not self.parallel:
+            talent_id = event.payload["talent_id"]
+            name = event.payload.get("display_name", talent_id)
+            self.start(f"回答:{talent_id}", "LLM回答", name, now)
+        elif event.type == "step_done" and self.parallel:
+            elapsed = event.payload.get("elapsed") or 0
+            start = max(self.started if self.started is not None else now, now - elapsed)
+            key = f"回答:{event.payload['talent_id']}"
+            self.start(key, "LLM回答", event.payload.get("display_name", event.payload["talent_id"]), start)
+            self.stop(key, now)
+        elif event.type in ("step_done", "step_error") and not self.parallel:
+            self.stop(f"回答:{event.payload.get('talent_id', '')}", now)
+        elif event.type in ("ui_turn_done", "ui_error", "ui_stopped"):
+            for key in list(self.active):
+                if key.startswith("回答:"):
+                    self.stop(key, now)
+
+    def elapsed(self, now: float, *, extend_to_now: bool = False) -> float:
+        origin = self.started if self.started is not None else now
+        last_end = max((span.end if span.end is not None else span.start for span in self.spans), default=origin)
+        return max(now if self.active or extend_to_now else last_end, origin + 0.001) - origin
+
+    def render(
+        self, width: int, now: float, viewport: TimelineViewport | None = None, *, extend_to_now: bool = False,
+        synth_only: bool = False,
+    ) -> list[TimelineLine]:
+        spans = list(self.spans)
+        spans.extend(span for span in self.active.values() if all(span is not item for item in spans))
+        origin = self.started if self.started is not None else now
+        total = self.elapsed(now, extend_to_now=extend_to_now)
+        view_start, view_end = (viewport or TimelineViewport()).interval(total)
+        start, end = origin + view_start, origin + view_end
+        duration = view_end - view_start
+        lanes = [
+            *([] if synth_only else [("LLM回答", "LLM 回答", 0)]),
+            *((f"合成{index}", timeline_engine_host(url), 1) for url, index in self.engines.items()),
+            *([] if synth_only else [("再生", "スピーカー再生", 2)]),
+        ]
+        label_width = min(max(1, width - 12), max((cell_width(label) for _, label, _ in lanes), default=1))
+        bar_width = max(1, width - label_width - 3)
+        mode = "全体" if viewport is None or viewport.seconds is None else (
+            "追従" if viewport.left is None else "過去"
+        )
+        lines = [
+            TimelineLine(f"経過 {view_start:.1f}〜{view_end:.1f}秒 ({mode})  #=処理 >=進行中"),
+            TimelineLine("F7/F8: 縮小/拡大  Ctrl-B/F: 時間移動  F11: 追従"),
+        ]
+        if self.omitted:
+            lines.append(TimelineLine("古い表示履歴は省略しています"))
+        for lane, lane_label, color_index in lanes:
+            rows: list[list[str]] = []
+            occupied: list[float] = []
+            ranges: list[list[tuple[int, int]]] = []
+            lane_spans = sorted((span for span in spans if span.lane == lane), key=lambda span: span.start)
+            for span in lane_spans:
+                finish = origin + total if span.end is None else span.end
+                if (finish <= start and span.start < start) or span.start >= end:
+                    continue
+                left = min(bar_width - 1, max(0, int((span.start - start) / duration * bar_width)))
+                right = min(bar_width, max(left + 1, int((finish - start) / duration * bar_width)))
+                row = next((i for i, until in enumerate(occupied) if until <= span.start), len(rows))
+                if row == len(rows):
+                    rows.append([" "] * bar_width)
+                    occupied.append(0.0)
+                    ranges.append([])
+                bar = rows[row]
+                occupied[row] = span.end if span.end is not None else float("inf")
+                ranges[row].append((left, right))
+                bar[left:right] = ["#"] * (right - left)
+                marker = span.end is None and finish <= end
+                if marker:
+                    bar[right - 1] = ">"
+                pos = left
+                limit = right - (1 if marker else 0)
+                label = re.sub(r"\s*[（(][^）)]*[）)]\s*$", "", span.label)
+                for char in label:
+                    char_width = cell_width(char)
+                    if char_width < 1 or pos + char_width > limit:
+                        break
+                    bar[pos] = char
+                    if char_width == 2:
+                        bar[pos + 1] = ""
+                    pos += char_width
+            if not rows:
+                rows.append([" "] * bar_width)
+                ranges.append([])
+            label_lines = wrap_cells(lane_label, label_width)
+            for index, bar in enumerate(rows):
+                prefix = label_lines[0] if index == 0 else ""
+                prefix += " " * max(0, label_width - cell_width(prefix))
+                bars = [
+                    (label_width + 1 + left, "".join(bar[left:right]), color_index)
+                    for left, right in ranges[index]
+                ]
+                lines.append(TimelineLine(f"{prefix}|{''.join(bar)}|", bars))
+            lines.extend(TimelineLine(label) for label in label_lines[1:])
+        return lines
+
+    def lines(self, width: int, now: float) -> list[str]:
+        return [line.text for line in self.render(width, now)]
+
+
 class TerminalModel:
     def __init__(self) -> None:
         self.messages: list[Message] = []
@@ -104,6 +332,9 @@ class TerminalModel:
         self.synthesizing: dict[str, str] = {}
         self.playing = ""
         self.spoken = ""
+        self.playing_file = ""
+        self.voice_files: dict[str, deque[str]] = {}
+        self.voice_messages: dict[str, Message] = {}
         self.busy = False
         self.awaiting = ""
         self.prompt = "入力 /quit 終了"
@@ -114,6 +345,10 @@ class TerminalModel:
         self.follow = True
         self.top = 0
         self.speaker_order: dict[str, int] = {}
+        self.timeline = TerminalTimeline()
+        self.timeline_viewport = TimelineViewport()
+        self.show_timeline = False
+        self.timeline_top = 0
 
     def add(self, name: str, text: str) -> Message:
         if name not in SYSTEM_NAMES and name not in self.speaker_order:
@@ -127,12 +362,17 @@ class TerminalModel:
         total = sum(len(m.text) + len(m.name) for m in self.messages)
         while total > HISTORY_CHARS and len(self.messages) > 1:
             removed = self.messages.pop(0)
+            for file, message in list(self.voice_messages.items()):
+                if message is removed:
+                    del self.voice_messages[file]
             total -= len(removed.text) + len(removed.name)
             self.top = max(0, self.top - len(removed._lines))
         if self.messages and len(self.messages[0].text) > HISTORY_CHARS:
             self.messages[0].text = self.messages[0].text[-HISTORY_CHARS:]
 
     def apply(self, event: UIEvent) -> None:
+        event_time = event.timestamp if isinstance(event, VoiceProgress) else None
+        self.timeline.apply(event, time.monotonic() if event_time is None else event_time)
         if isinstance(event, VoiceProgress):
             if event.kind == "synth_start":
                 self.synthesizing[event.engine] = event.name
@@ -140,13 +380,17 @@ class TerminalModel:
                 self.synthesizing.pop(event.engine, None)
             elif event.kind == "play_start":
                 self.playing, self.spoken = event.name, event.text
+                self.playing_file = event.file
             elif event.kind == "play_stop":
                 self.playing, self.spoken = "", ""
+                self.playing_file = ""
             return
         p = event.payload
         kind = event.type
         if kind == "session_start":
             self.add("セッション", f"{p['session_id']} / {p['org']} / {p.get('workflow') or '直接送信'}")
+        elif kind == "ui_voice_queued":
+            self.voice_files.setdefault(p["talent_id"], deque()).append(p["file"])
         elif kind == "step_start":
             tid = p["talent_id"]
             self.active[tid] = self.add(p["display_name"], "")
@@ -163,6 +407,13 @@ class TerminalModel:
             if message is None:
                 message = self.add(p.get("display_name", tid), "")
             message.text = p["text"]
+            files = self.voice_files.get(tid)
+            if files:
+                file = files.popleft()
+                if any(item is message for item in self.messages):
+                    self.voice_messages[file] = message
+                if not files:
+                    del self.voice_files[tid]
             self.add("計測", format_step_metrics_line(p) + "\n")
             self.generating.pop(tid, None)
             self.trim()
@@ -275,7 +526,15 @@ class TerminalSession:
 
                 voice = create_voice_reader(self.args, self.ctx)
                 if voice:
+                    from studio.voice import DEFAULT_BASE_URL, parse_voicevox_urls
+                    from studio.voice_engines import expand_engine_spec
+
+                    urls = parse_voicevox_urls(expand_engine_spec(self.args.voicevox_url, self.ctx.root, DEFAULT_BASE_URL))
+                    self.events.put(EngineEvent("ui_voice_engines", {"engines": urls}))
                     voice.on_progress = self.events.put
+                    voice.on_queued = lambda talent_id, file: self.events.put(
+                        EngineEvent("ui_voice_queued", {"talent_id": talent_id, "file": file})
+                    )
                     with self.voice_lock:
                         self.voice = voice
                         cancel_voice = self.cancel_voice.is_set()
@@ -393,6 +652,7 @@ class CallFrame:
     ctx: SessionContext
     session: TerminalSession
     transcript: CallTranscript = field(default_factory=CallTranscript)
+    timeline: TerminalTimeline = field(default_factory=TerminalTimeline)
     session_id: str = ""
     returned: list[str] = field(default_factory=list)
     call_id: str = ""
@@ -475,6 +735,15 @@ def initialize_name_colors() -> tuple[int, ...]:
         return ()  # 見出し側で通知済みのため黙って無効化する
 
 
+def timeline_colors(name_colors: tuple[int, ...]) -> tuple[int, ...]:
+    return (name_colors[3], name_colors[0], name_colors[4]) if len(name_colors) >= 5 else ()
+
+
+def speaking_attribute(heading_color: int) -> int:
+    attr = heading_color | (curses.termattrs() & curses.A_BOLD)
+    return attr or (curses.termattrs() & curses.A_REVERSE)
+
+
 def draw(
     screen: curses.window, model: TerminalModel, size: Layout, text: str, cursor: int,
     heading_color: int = 0, name_colors: tuple[int, ...] = (), ctx: SessionContext | None = None,
@@ -482,27 +751,48 @@ def draw(
 ) -> None:
     headings: dict[int, str] = {}
     names: dict[int, tuple[str, int]] = {}
+    highlighted: set[int] = set()
+    timeline_bars: dict[int, list[tuple[int, str, int]]] = {}
     if size.height < 10 or size.width < 39:
         lines = ["端末を広げてください（推奨 80桁 x 20行）", "/quit または Ctrl-Q で終了"]
         cursor_y, cursor_x = 0, 0
     else:
-        title = "MultiRoleStudioCLI | F2/F3 /select 切替 | PgUp/PgDn Ctrl-P/N | Ctrl-Q 終了"
+        title = "MultiRoleStudioCLI | F2/F3 切替 | F5/Ctrl-T 時間 | F6 再生 | Ctrl-Q"
         if model.closing:
             title = ("切替準備中" if switch_stopping else "終了準備中") + "（応答・音声再生の終了を待っています）"
         current = f" {ctx.org_id} / {ctx.workflow_id or '直接送信'}" if ctx else ""
-        lines = [title, "[会話]" + current + ("" if model.follow else " 過去を閲覧中 / End で追従")]
-        headings[1] = "[会話]"
-        conversation = model.visible(size.width, size.conversation_height)
-        if name_colors:
+        heading = "[タイムライン]" if model.show_timeline else "[会話]"
+        lines = [title, heading + current + ("" if model.show_timeline or model.follow else " 過去を閲覧中 / End で追従")]
+        headings[1] = heading
+        if model.show_timeline:
+            timeline_lines = model.timeline.render(size.width, time.monotonic(), model.timeline_viewport)
+            model.timeline_top = min(model.timeline_top, max(0, len(timeline_lines) - size.conversation_height))
+            visible_timeline = timeline_lines[model.timeline_top:model.timeline_top + size.conversation_height]
+            conversation = [line.text for line in visible_timeline]
+            colors = timeline_colors(name_colors)
+            if colors:
+                for offset, line in enumerate(visible_timeline):
+                    timeline_bars[len(lines) + offset] = [
+                        (x, text, colors[color_index]) for x, text, color_index in line.bars
+                    ]
+        else:
+            conversation = model.visible(size.width, size.conversation_height)
+        if not model.show_timeline:
             # 各メッセージ先頭行の「名前:」を初出順の色で上書きする
             first_lines: dict[int, str] = {}
             index = 0
+            playing_message = model.voice_messages.get(model.playing_file)
             for message in model.messages:
                 first_lines[index] = message.name
-                index += len(message.lines(size.width))
+                count = len(message.lines(size.width))
+                if playing_message is message:
+                    for line in range(index, index + count):
+                        if model.top <= line < model.top + len(conversation):
+                            highlighted.add(len(lines) + line - model.top)
+                index += count
             for offset in range(len(conversation)):
                 name = first_lines.get(model.top + offset)
-                if name in model.speaker_order:
+                if name_colors and name in model.speaker_order:
                     attr = name_colors[model.speaker_order[name] % len(name_colors)]
                     names[len(lines) + offset] = (f"{name}:", attr)
         lines += conversation + [""] * (size.conversation_height - len(conversation))
@@ -519,7 +809,7 @@ def draw(
         normal_prompt = model.prompt == "入力 /quit 終了"
         input_heading = "[入力]" if normal_prompt else "[" + model.prompt + "]"
         headings[len(lines)] = input_heading
-        hint = " /help /call /jump /return /quit" if normal_prompt else ""
+        hint = " /help /call /jump /return /quit /replay" if normal_prompt else ""
         lines.append(input_heading + hint)
         start = cursor
         while start > 0 and cell_width(text[start - 1:cursor]) < size.width - 3:
@@ -533,11 +823,17 @@ def draw(
         screen.clrtoeol()
         if y < len(lines):
             screen.addstr(y, 0, wrap_cells(lines[y], size.width)[0])
+            if y in highlighted:
+                attr = speaking_attribute(heading_color)
+                if attr:
+                    screen.addstr(y, 0, wrap_cells(lines[y], size.width)[0], attr)
             if heading_attr and y in headings:
                 screen.addstr(y, 0, wrap_cells(headings[y], size.width)[0], heading_attr)
             if y in names:
                 prefix, attr = names[y]
                 screen.addstr(y, 0, wrap_cells(prefix, size.width)[0], attr | bold)
+            for x, bar, attr in timeline_bars.get(y, []):
+                screen.addstr(y, x, bar, attr | bold)
     if size.height:
         screen.move(min(cursor_y, size.height - 1), min(cursor_x, size.width - 1))
     screen.noutrefresh()
@@ -621,6 +917,7 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
     name_colors = initialize_name_colors()
     session = TerminalSession(ctx, args)
     frame = CallFrame(ctx, session)
+    model.timeline = frame.timeline
     stack: list[CallFrame] = []
     output = OutputToEvents(session.events.put)
     text, cursor = "", 0
@@ -635,6 +932,17 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
     return_stopping = False
     pending_context: SessionContext | None = None
     switch_stopping = False
+    pending_replay = False
+    last_timeline_draw = 0.0
+
+    def request_replay() -> None:
+        nonlocal pending_replay
+        if model.busy or model.awaiting or pending_context is not None or pending_return or pending_call is not None:
+            model.add("通知", "回答処理と切替が完了してから再生してください")
+        else:
+            pending_replay = True
+            model.add("通知", "読み上げの完了を待ってセッション再生を開きます")
+            session.requests.put(PauseRequest())
 
     def load_target(org_id: str, workflow_id: str | None) -> SessionContext | None:
         try:
@@ -665,6 +973,8 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
             call_topic=target.topic, context_mode=target.mode,
             jump_id=jump_id,
         )
+        model.timeline = frame.timeline
+        model.timeline_top = 0
         output.post = session.events.put
         model.stopped = model.closing = False
         suffix = "（/return で戻る）" if stack else "（戻り先なし）"
@@ -703,6 +1013,22 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                             frame.transcript.add(event.payload.get("display_name", event.payload["talent_id"]), event.payload["text"])
                         elif event.type == "step_error" and frame.transcript.turns:
                             frame.transcript.add("実行エラー", f"{event.payload['talent_id']}: {event.payload['error']}")
+                        elif event.type == "ui_paused" and pending_replay and not model.failed:
+                            from studio.terminal_replay import run_replay
+
+                            pending_replay = False
+                            try:
+                                quit_requested = run_replay(
+                                    screen, ctx.root, args.reserve_lines, heading_color, name_colors,
+                                    args.voicevox_url,
+                                )
+                            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                                model.add("エラー", f"セッションを再生できません: {exc}")
+                            else:
+                                if quit_requested:
+                                    model.closing = True
+                                    session.stop(interrupt_voice=True)
+                            screen.redrawwin()
                         elif event.type == "ui_paused" and pending_call is not None and pending_call.operation == "call" and not model.failed:
                             output.flush()
                             while not session.events.empty():
@@ -740,6 +1066,8 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                             parent.transcript.add(f"{label} の呼出結果", result)
                             frame = stack.pop()
                             ctx, session = frame.ctx, frame.session
+                            model.timeline = frame.timeline
+                            model.timeline_top = 0
                             output.post = session.events.put
                             model.stopped = model.closing = False
                             pending_return = return_stopping = False
@@ -752,6 +1080,8 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                         ctx, pending_context = pending_context, None
                         session = TerminalSession(ctx, args)
                         frame = CallFrame(ctx, session)
+                        model.timeline = frame.timeline
+                        model.timeline_top = 0
                         output.post = session.events.put
                         model.stopped = model.closing = False
                         switch_stopping = False
@@ -766,6 +1096,9 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                     session.stop()
                     dirty = True
                 current_size = layout(*screen.getmaxyx(), voice, args.reserve_lines)
+                now = time.monotonic()
+                if model.show_timeline and now - last_timeline_draw >= 1:
+                    dirty = True
                 if dirty or current_size != previous_size:
                     if selector:
                         draw_selector(screen, selector, current_size)
@@ -773,6 +1106,7 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                         draw_call_form(screen, call_form, current_size)
                     else:
                         draw(screen, model, current_size, text, cursor, heading_color, name_colors, ctx, switch_stopping)
+                        last_timeline_draw = now
                     dirty, previous_size = False, current_size
                 try:
                     key = screen.get_wch()
@@ -789,11 +1123,22 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                     pending_context = None
                     pending_call = None
                     pending_return = False
+                    pending_replay = False
                     selector = None
                     call_form = None
                     switch_stopping = False
                     model.closing = True
                     session.stop(interrupt_voice=True)
+                elif key in (curses.KEY_F5, "\x14") and selector is None and call_form is None:
+                    model.show_timeline = not model.show_timeline
+                elif pending_replay:
+                    continue
+                elif model.show_timeline and selector is None and call_form is None and model.timeline_viewport.handle(
+                    key, model.timeline.elapsed(time.monotonic())
+                ):
+                    pass
+                elif key == curses.KEY_F6 and selector is None and call_form is None and not model.closing:
+                    request_replay()
                 elif selector is not None:
                     if key == "\x1b":
                         if selector.stage == "workflow":
@@ -897,6 +1242,12 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                             model.follow = False
                             model.top = len(model.conversation(current_size.width)) - len(lines)
                         text, cursor = "", 0
+                    elif submitted.split(maxsplit=1)[:1] == ["/replay"]:
+                        if submitted != "/replay":
+                            model.add("通知", "使い方: /replay（セッションは一覧から選択します）")
+                        else:
+                            request_replay()
+                        text, cursor = "", 0
                     elif submitted == "/return":
                         if not stack:
                             model.add("通知", "戻る呼び出し元がありません")
@@ -991,11 +1342,20 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                         curses.KEY_NPAGE: current_size.conversation_height,
                         curses.KEY_UP: -1, curses.KEY_DOWN: 1,
                     }[key]
-                    model.scroll(delta, current_size.width, current_size.conversation_height)
+                    if model.show_timeline:
+                        model.timeline_top = max(0, model.timeline_top + delta)
+                    else:
+                        model.scroll(delta, current_size.width, current_size.conversation_height)
                 elif key == curses.KEY_END:
-                    model.follow = True
+                    if model.show_timeline:
+                        model.timeline_top = len(model.timeline.lines(current_size.width, time.monotonic()))
+                    else:
+                        model.follow = True
                 elif key == curses.KEY_HOME:
-                    model.follow, model.top = False, 0
+                    if model.show_timeline:
+                        model.timeline_top = 0
+                    else:
+                        model.follow, model.top = False, 0
                 elif key == curses.KEY_LEFT:
                     cursor = max(0, cursor - 1)
                 elif key == curses.KEY_RIGHT:

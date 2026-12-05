@@ -611,6 +611,109 @@ def test_resume_infers_voice_only_when_not_saved(studio_root: Path, monkeypatch)
     assert "音声記録から ON と推定" not in result[2]
 
 
+@pytest.mark.parametrize("force", [False, True])
+def test_session_regeneration_shows_live_timeline(studio_root: Path, monkeypatch, force: bool) -> None:
+    import io
+    import socket
+    import threading
+    import wave
+    from playwright.sync_api import sync_playwright
+    import MultiRoleStudioWeb as web
+    from studio import voice
+
+    session_id = "20261205_123456"
+    session_dir = studio_root / "sessions"
+    audio = session_dir / "audio" / session_id
+    audio.mkdir(parents=True)
+    records = [
+        {"type": "session_meta", "organization": "solo", "talents": {"solo_bot": "話者"}},
+        {"type": "user_input", "text": "質問"},
+        {"type": "step", "talent_id": "solo_bot", "text": "回答"},
+    ]
+    events = [
+        {"kind": "turn_start", "t": 0, "turn": 1},
+        {"kind": "step_start", "t": 1, "turn": 1, "talent_id": "solo_bot"},
+        {"kind": "step_done", "t": 2, "turn": 1, "talent_id": "solo_bot"},
+        {"kind": "utterance_text", "t": 2, "turn": 1, "file": "01_solo_bot.wav",
+         "talent_id": "solo_bot", "text": "回答"},
+        {"kind": "end", "t": 3},
+    ]
+    (session_dir / f"{session_id}.jsonl").write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
+    (audio / "timeline.jsonl").write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
+    (studio_root / "organizations" / "solo" / "voice_mapping.json").write_text(
+        json.dumps({"solo_bot": {"speaker": 1}}), encoding="utf-8"
+    )
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setparams((1, 2, 10, 0, "NONE", "not compressed"))
+        wav.writeframes(b"\x01\x00" * 4)
+    if force:
+        (audio / "u01_user.wav").write_bytes(buffer.getvalue())
+        (audio / "01_solo_bot.wav").write_bytes(buffer.getvalue())
+    entered, release = threading.Event(), threading.Event()
+
+    def synthesize(*_args):
+        entered.set()
+        assert release.wait(40)
+        return buffer.getvalue()
+
+    class Monitor:
+        def start(self): pass
+        def states(self): return []
+
+    monkeypatch.setattr(web, "engine_monitor", lambda _urls: Monitor())
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    demo = web.build_ui(studio_root, cli_org="solo", voicevox_url="http://voice.test:50021")
+    try:
+        demo.launch(server_name="127.0.0.1", server_port=port, prevent_thread_lock=True, quiet=True,
+                    css=web.STUDIO_WEB_CSS, head=web.STUDIO_HEAD)
+        web.mount_timeline_route(demo.app, studio_root)
+        with sync_playwright() as playwright:
+            if not Path(playwright.chromium.executable_path).is_file():
+                pytest.skip("Playwright Chromium がインストールされていません")
+            browser = playwright.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                page.get_by_role("tab", name="📄 セッション").click()
+                button = "音声を作り直して再生" if force else "タイミング再生"
+                page.get_by_role("button", name=button, exact=True).click()
+                assert entered.wait(10)
+                locator = page.locator("#studio-session-timing iframe")
+                locator.wait_for()
+                frame = locator.element_handle().content_frame()
+                assert frame is not None
+                url = frame.evaluate("DATA.timeline_url")
+                response = page.request.get(f"http://127.0.0.1:{port}{url}")
+                assert response.status == 200
+                assert '"synth_start"' in response.text()
+                assert float(response.headers["x-studio-elapsed"]) >= 0
+                frame.wait_for_function("() => events.some(e => e.kind === 'synth_start')", timeout=10000)
+                assert frame.evaluate("model.lanes.map(lane => lane.label)") == ["voice.test"]
+                assert frame.evaluate("model.lanes[0].bars.some(bar => bar.open)") is True
+                page.route("**/studio/regeneration/**", lambda route: route.abort())
+                frame.wait_for_function(
+                    "() => document.getElementById('warning').textContent.includes('音声生成タイムラインを取得できません')",
+                    timeout=5000,
+                )
+                page.unroute("**/studio/regeneration/**")
+                frame.wait_for_function("() => !document.getElementById('warning').textContent", timeout=5000)
+                assert page.request.get(f"http://127.0.0.1:{port}{url}").status == 200
+                release.set()
+                page.frame_locator("#studio-session-timing iframe").locator("body:not(.live)").wait_for(timeout=15000)
+                assert page.request.get(f"http://127.0.0.1:{port}{url}").status == 404
+            finally:
+                release.set()
+                browser.close()
+    finally:
+        release.set()
+        demo.close()
+
+
 @pytest.mark.parametrize("viewport", [{"width": 1500, "height": 800}, {"width": 900, "height": 600}])
 def test_session_timing_replay_can_be_scrolled_into_view(studio_root: Path, monkeypatch, viewport) -> None:
     import socket

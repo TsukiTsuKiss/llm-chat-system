@@ -90,6 +90,7 @@ def test_voice_progress_reports_chunk_only_when_playback_starts(tmp_path: Path, 
     import threading
 
     progress = []
+    queued = []
     playing = threading.Event()
     release = threading.Event()
     monkeypatch.setattr(voice, "_find_player", lambda: ["fake-player"])
@@ -102,9 +103,11 @@ def test_voice_progress_reports_chunk_only_when_playback_starts(tmp_path: Path, 
 
     monkeypatch.setattr(VoiceReader, "_play_one", play)
     reader = VoiceReader(tmp_path, {"a_bot": {"speaker": 1}}, on_progress=progress.append)
+    reader.on_queued = lambda talent_id, file: queued.append((talent_id, file))
     try:
         reader.handle(EngineEvent("session_start", {"session_id": "progress"}))
         reader.handle(EngineEvent("step_done", {"talent_id": "a_bot", "display_name": "話す人", "text": "test"}))
+        assert queued == [("a_bot", "01_a_bot.wav")]
         assert playing.wait(timeout=5)
         starts = [event for event in progress if event.kind == "play_start"]
         assert [(event.talent_id, event.name, event.text) for event in starts] == [("a_bot", "話す人", "first。")]
@@ -115,6 +118,13 @@ def test_voice_progress_reports_chunk_only_when_playback_starts(tmp_path: Path, 
     assert len([event for event in progress if event.kind == "play_stop"]) == 2
     assert len([event for event in progress if event.kind == "synth_start"]) == 2
     assert len([event for event in progress if event.kind == "synth_stop"]) == 2
+    playback = [event for event in progress if event.kind in ("play_start", "play_stop")]
+    assert [event.file for event in playback] == ["01_a_bot.wav"] * 4
+    assert all(event.timestamp is not None for event in playback)
+    assert all(
+        a.timestamp is not None and b.timestamp is not None and a.timestamp <= b.timestamp
+        for a, b in zip(playback, playback[1:])
+    )
 
 
 def test_drain_waits_for_synthesis_and_playback_and_keeps_session(tmp_path: Path, monkeypatch):
@@ -667,7 +677,6 @@ def test_replay_page_estimates_reading_progress_from_chunks():
     html = (Path(voice.__file__).with_name("voice_replay.html")).read_text(encoding="utf-8")
 
     assert "function readingProgress" in html and "progress, instant, restart }, \"*\")" in html
-    assert "play_start が無い" in html
 
 
 def test_talents_markdown_shows_voicevox_character_when_labeled(tmp_path: Path):
@@ -1407,6 +1416,101 @@ def test_replay_page_sorts_scripts_and_uses_speaker_chunk_offsets():
             browser.close()
 
 
+def test_shared_replay_navigation_in_browser_and_terminal(tmp_path: Path):
+    from playwright.sync_api import sync_playwright
+    from studio.terminal_replay import ReplayPlan, ReplayPlay
+    from studio.voice_timeline import _render_page, jump_utterance, playback_model
+
+    events = [
+        {"kind": "utterance", "t": 0, "file": "u01_user.wav", "duration": 1},
+        {"kind": "play_start", "t": 0, "file": "u01_user.wav"},
+        {"kind": "play_stop", "t": 1, "file": "u01_user.wav"},
+        {"kind": "speaker_play", "t": 3, "end": 4, "file": "01_a.wav", "offset": 0},
+        {"kind": "speaker_play", "t": 5, "end": 6, "file": "01_a.wav", "offset": 1},
+        {"kind": "speaker_play", "t": 7, "end": 8, "file": "02_a.wav", "offset": 0},
+        {"kind": "speaker_play", "t": 9, "end": 10, "file": "03_a.wav", "failed": True},
+        {"kind": "utterance", "t": 10, "file": "04_a.wav", "duration": 1},
+    ]
+    shared = playback_model(events)
+    assert shared["utterance_starts"] == [0, 3, 7, 10]
+    assert [(p["start"], p["offset"]) for p in shared["plays"]] == [(0, 0), (3, 0), (5, 1), (7, 0), (10, 0)]
+    plan = ReplayPlan("s", "", tmp_path, [], [], [ReplayPlay(**p) for p in shared["plays"]],
+                      [], [], 11, True, {}, playback=shared)
+    cases = [(0, -1, 0), (0, 1, 3), (3.1, 1, 7), (5, -1, 0),
+             (5.01, -1, 3), (7.1, -1, 3), (10.1, 1, 10.1)]
+    for position, direction, expected in cases:
+        assert jump_utterance(shared, position, direction) == expected
+        assert plan.jump(position, direction) == expected
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium がインストールされていません")
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.set_content(_render_page({"events": events, "playback": shared}))
+            assert page.evaluate("model.plays.map(p => [p.start, p.end, p.file, p.offset])") == [
+                [p["start"], p["end"], p["file"], p["offset"]] for p in shared["plays"]
+            ]
+            for position, direction, expected in cases:
+                assert page.evaluate(
+                    "([position, direction]) => { now = position; jumpUtterance(direction); return now; }",
+                    [position, direction],
+                ) == expected
+        finally:
+            browser.close()
+
+
+def test_live_replay_uses_snapshot_and_reports_fetch_failure(tmp_path: Path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from playwright.sync_api import sync_playwright
+    from studio.voice_timeline import _render_page, mount_timeline_route, playback_model
+
+    events = [
+        {"kind": "speaker_play", "t": 1, "end": 2, "file": "01_a.wav", "offset": 0},
+        {"kind": "speaker_play", "t": 3, "end": 4, "file": "01_a.wav", "offset": 1},
+        {"kind": "speaker_play", "t": 5, "end": 6, "file": "02_a.wav", "offset": 0},
+        {"kind": "end", "t": 6},
+    ]
+    audio = tmp_path / "sessions" / "audio" / "s"
+    audio.mkdir(parents=True)
+    timeline = audio / "timeline.jsonl"
+    timeline.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+    app = FastAPI()
+    mount_timeline_route(app, tmp_path)
+    mount_timeline_route(app, tmp_path)
+    client = TestClient(app)
+    response = client.get("/studio/audio/s/playback.json")
+    assert response.status_code == 200
+    snapshot = response.json()
+    assert snapshot == {"events": events, "playback": playback_model(events)}
+    assert client.get("/studio/audio/missing/playback.json").status_code == 404
+    timeline.write_text("{", encoding="utf-8")
+    assert client.get("/studio/audio/s/playback.json").status_code == 422
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium がインストールされていません")
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.route("**/playback.json?*", lambda route: route.fulfill(json=snapshot))
+            page.set_content(_render_page({"live": True, "playback_url": "http://example.test/playback.json"}))
+            page.evaluate("toReplay()")
+            page.evaluate("pause()")
+            assert page.evaluate("LIVE") is False
+            assert page.evaluate("DATA.playback.utterance_starts") == [1, 5]
+            assert page.evaluate("() => { now = 1.1; jumpUtterance(1); return now; }") == 5
+            page.close()
+            page = browser.new_page()
+            page.route("**/playback.json?*", lambda route: route.fulfill(status=503))
+            page.set_content(_render_page({"live": True, "playback_url": "http://example.test/playback.json"}))
+            page.evaluate("toReplay()")
+            assert page.evaluate("LIVE") is True
+            assert "HTTP 503" in page.locator("#warning").inner_text()
+        finally:
+            browser.close()
+
+
 def test_missing_audio_includes_user_input(tmp_path: Path):
     from studio.voice_regen import missing_audio_files
 
@@ -1505,6 +1609,151 @@ def test_regenerate_audio_reports_when_engine_unreachable(tmp_path: Path, monkey
     monkeypatch.setattr(voice, "engine_available", lambda url=None: False)
     result = regenerate_audio(tmp_path, "r1", urls=["http://e1"])
     assert result.failed == ["01_a.wav", "02_a.wav"] and "接続できない" in result.message
+
+
+def test_regeneration_timeline_records_real_concurrent_synthesis(tmp_path: Path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from studio.voice_regen import regenerate_audio
+    from studio.voice_timeline import RegenerationTimeline
+
+    audio = _regen_session(tmp_path)
+    original = (audio / "timeline.jsonl").read_bytes()
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+
+    def synthesize(*_args):
+        entered.set()
+        assert release.wait(5)
+        return _wav(b"\x01\x00")
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    progress = RegenerationTimeline()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(regenerate_audio, tmp_path, "r1", urls=["http://e1"], progress=progress)
+            assert entered.wait(5)
+            active = progress.snapshot()
+            assert len(active) == 1 and active[0]["kind"] == "synth_start"
+            assert active[0]["file"] == "01_a.wav" and active[0]["engine"] == "http://e1"
+            release.set()
+            result = future.result(timeout=5)
+    finally:
+        release.set()
+    events = progress.snapshot()
+    starts = {event["job"]: event for event in events if event["kind"] == "synth_start"}
+    done = {event["job"]: event for event in events if event["kind"] == "synth"}
+    assert len(starts) == 2 and starts.keys() == done.keys()
+    assert all(done[job]["end"] >= start["t"] and not done[job]["failed"] for job, start in starts.items())
+    assert len(result.created) == 2 and (audio / "timeline.jsonl").read_bytes() == original
+
+
+def test_regeneration_web_timeline_keeps_overlapping_jobs_separate():
+    from playwright.sync_api import sync_playwright
+    from studio.voice_timeline import RegenerationTimeline, _render_page
+
+    progress = RegenerationTimeline()
+    first = progress.begin("http://engine", "01_a.wav")
+    progress.begin("http://engine", "02_b.wav")
+    progress.finish(first, failed=True)
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium がインストールされていません")
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.set_content(_render_page({
+                "live": True, "regeneration": True, "engines": ["http://engine"],
+                "names": {"a": "A", "b": "B"}, "events": progress.snapshot(),
+            }))
+            assert page.evaluate("model.lanes.map(lane => lane.label)") == ["engine"]
+            assert page.evaluate("model.lanes[0].bars.map(bar => !!bar.open).sort()") == [False, True]
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_regenerate_audio_does_not_save_partial_speech(tmp_path: Path, monkeypatch, force):
+    from studio.voice_regen import regenerate_audio
+    from studio.voice_timeline import RegenerationTimeline
+
+    audio_dir = _regen_session(tmp_path)
+    (audio_dir / "02_a.wav").write_bytes(_wav(b"\x09\x00"))
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "split_for_speech", lambda _text: ["first", "second"])
+
+    def synthesize(text, *_args):
+        if text == "second":
+            raise OSError("音声合成失敗")
+        return _wav(b"\x01\x00")
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    progress = RegenerationTimeline()
+    result = regenerate_audio(tmp_path, "r1", urls=["http://e1"], force=force, progress=progress)
+    assert result.failed == (["01_a.wav", "02_a.wav"] if force else ["01_a.wav"])
+    assert not result.created
+    assert "作れませんでした" in result.message
+    assert not (audio_dir / "01_a.wav").exists()
+    assert (audio_dir / "02_a.wav").read_bytes() == _wav(b"\x09\x00")
+    assert any(event.get("failed") for event in progress.snapshot() if event["kind"] == "synth")
+
+
+def test_regenerate_audio_cancels_queued_jobs(tmp_path: Path, monkeypatch):
+    import threading
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from studio.voice_regen import regenerate_audio
+
+    audio_dir = _regen_session(tmp_path)
+    entered, release, submitted, queued_cancelled, cancel = (threading.Event() for _ in range(5))
+    calls = []
+    results = []
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "split_for_speech", lambda text: [text])
+
+    def synthesize(text, *_args):
+        calls.append(text)
+        entered.set()
+        assert release.wait(5)
+        return _wav(b"\x01\x00")
+
+    original_cancel = Future.cancel
+    original_submit = ThreadPoolExecutor.submit
+    submitted_count = 0
+
+    def capture_submit(pool, *args, **kwargs):
+        nonlocal submitted_count
+        future = original_submit(pool, *args, **kwargs)
+        submitted_count += 1
+        if submitted_count == 2:
+            submitted.set()
+        return future
+
+    def capture_cancel(future):
+        value = original_cancel(future)
+        if value:
+            queued_cancelled.set()
+        return value
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", capture_submit)
+    monkeypatch.setattr(Future, "cancel", capture_cancel)
+    worker = threading.Thread(target=lambda: results.append(
+        regenerate_audio(tmp_path, "r1", urls=["http://e1"], cancel=cancel)
+    ))
+    worker.start()
+    try:
+        assert entered.wait(5)
+        assert submitted.wait(5)
+        cancel.set()
+        assert queued_cancelled.wait(5)
+    finally:
+        release.set()
+        worker.join(timeout=10)
+    assert not worker.is_alive()
+    assert len(calls) == 1
+    assert "中止" in results[0].message
+    assert not (audio_dir / "01_a.wav").exists()
+    assert not (audio_dir / "02_a.wav").exists()
 
 
 def test_voice_cleanup_deletes_only_regenerable_old_wavs(tmp_path: Path):

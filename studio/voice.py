@@ -694,6 +694,8 @@ class VoiceProgress:
     name: str
     text: str = ""
     engine: str = ""
+    file: str = ""
+    timestamp: float | None = None
 
 
 @dataclass(frozen=True)
@@ -743,6 +745,7 @@ class VoiceReader:
             print("[voice] 再生コマンド (pw-play/paplay/aplay/ffplay) が見つからないため wav を保存のみします", file=sys.stderr)
         self._on_utterance = on_utterance
         self.on_progress = on_progress
+        self.on_queued: Callable[[str, str], None] | None = None
         self._names: dict[str, str] = {}
         self._out_dir: Path | None = None
         self._count = 0
@@ -826,6 +829,9 @@ class VoiceReader:
         if slot in self._roles:
             extra["slot"] = slot  # 再生成で、役割の話し方を再現する
         self.timeline.add("utterance_text", file=path.name, talent_id=talent_id, text=shown, **extra)
+        on_queued = self.on_queued
+        if on_queued is not None:
+            on_queued(talent_id, path.name)
         if tag is not None:
             self.tags[path] = tag
         self._queue.put((path, text, entry))
@@ -847,6 +853,7 @@ class VoiceReader:
         self._cancelled.set()
         self._failed = True
         self.on_progress = None
+        self.on_queued = None
         with self._player_lock:
             process = self._player_process
         if process is not None:
@@ -1043,7 +1050,10 @@ class VoiceReader:
         callback = self.on_progress
         if callback is not None:
             talent_id = file.removesuffix(".wav").partition("_")[2]
-            callback(VoiceProgress(kind, talent_id, self._names.get(talent_id, talent_id), text, engine))
+            callback(VoiceProgress(
+                kind, talent_id, self._names.get(talent_id, talent_id), text, engine,
+                file=file, timestamp=time.monotonic(),
+            ))
 
     def _play_one(self, wav: bytes) -> bool:
         # 再生に失敗しても、スレッドを止めない（止まると以降の発言が読まれない）。デバイスが一瞬使えない場合に備え、1 回だけやり直す

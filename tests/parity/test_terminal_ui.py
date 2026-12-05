@@ -29,6 +29,7 @@ from studio.terminal_ui import (
     SessionSelector,
     TerminalModel,
     TerminalSession,
+    TerminalTimeline,
     cell_width,
     draw,
     initialize_heading_color,
@@ -37,6 +38,819 @@ from studio.terminal_ui import (
     wrap_cells,
 )
 from studio.voice import VoiceProgress
+
+
+def _replay_fixture(root: Path, session_id: str = "saved") -> Path:
+    sessions = root / "sessions"
+    sessions.mkdir(exist_ok=True)
+    records = [
+        {"type": "session_meta", "organization": "solo", "workflow": "discussion", "talents": {"a": "話者"}},
+        {"type": "user_input", "text": "質問"},
+        {"type": "step", "talent_id": "a", "text": "**元の回答**"},
+    ]
+    (sessions / f"{session_id}.jsonl").write_text(
+        "\n".join(json.dumps(record, ensure_ascii=False) for record in records), encoding="utf-8"
+    )
+    audio = sessions / "audio" / session_id
+    audio.mkdir(parents=True)
+    return audio
+
+
+class _ReplayScreen:
+    def getmaxyx(self):
+        return 24, 100
+
+
+def test_voice_check_reviews_edits_and_rejects_without_calling_llm(tmp_path, monkeypatch):
+    import curses
+    import studio.terminal_replay as replay
+    import studio.terminal_voice_check as check
+    from studio.voice_check import list_pending, save_pending
+
+    _replay_fixture(tmp_path)
+    (tmp_path / "organizations" / "solo").mkdir(parents=True)
+    save_pending(tmp_path, "solo", [("Foo", "フー"), ("Bar", "バー")], "saved", {"Foo": "フオ"})
+    keys = iter([" ", "e", "\x15", "ひ", "\n", "\x15", "フ", "ウ", "\n", "a",
+                 curses.KEY_DOWN, " ", "d", "\x1b"])
+    screens = []
+    monkeypatch.setattr(replay, "_key", lambda _screen: next(keys))
+    monkeypatch.setattr(replay, "_draw_lines", lambda _screen, lines, *_args: screens.append(lines))
+    monkeypatch.setattr(check, "suggest_for_session", lambda *_args, **_kwargs: pytest.fail("明示操作なしで点検"))
+    assert not check.show_voice_check(_ReplayScreen(), tmp_path, "saved", 0)
+    registered = json.loads((tmp_path / "organizations" / "solo" / "voice_dictionary.json").read_text())
+    pending = json.loads((tmp_path / "organizations" / "solo" / "voice_dictionary.pending.json").read_text())
+    assert registered == {"Foo": "フウ"}
+    assert pending["rejected"] == ["Bar"]
+    assert list_pending(tmp_path, "solo") == []
+    assert any("カタカナで入力" in line for lines in screens for line in lines)
+    assert any("フオ → フー" in line for lines in screens for line in lines)
+
+
+def test_voice_check_runs_only_on_request_and_reports_errors(tmp_path, monkeypatch):
+    import studio.terminal_replay as replay
+    import studio.terminal_voice_check as check
+
+    calls = []
+    monkeypatch.setattr(replay, "_draw_lines", lambda *_args: None)
+    monkeypatch.setattr(replay, "_key", lambda _screen: threading.Event().wait(0.001) or None)
+    monkeypatch.setattr(check, "suggest_for_session", lambda root, session, *, urls: (
+        calls.append((root, session, urls)) or ("solo", "mock/model", [("Foo", "フー")])
+    ))
+    message, leave, quit_requested = check._run_check(_ReplayScreen(), tmp_path, "saved", 0, "http://voice.test")
+    assert calls == [(tmp_path, "saved", ["http://voice.test"])]
+    assert "1 件" in message and "mock/model" in message
+    assert not leave and not quit_requested
+
+    def failed(*_args, **_kwargs):
+        raise ConnectionError("ENGINE unavailable")
+
+    monkeypatch.setattr(check, "suggest_for_session", failed)
+    message, leave, quit_requested = check._run_check(_ReplayScreen(), tmp_path, "saved", 0, "http://voice.test")
+    assert "ConnectionError" in message and "ENGINE unavailable" in message
+    assert not leave and not quit_requested
+
+
+def test_voice_check_supports_multiple_candidate_selection(tmp_path, monkeypatch):
+    import curses
+    import studio.terminal_replay as replay
+    import studio.terminal_voice_check as check
+    from studio.voice_check import save_pending
+
+    _replay_fixture(tmp_path)
+    (tmp_path / "organizations" / "solo").mkdir(parents=True)
+    save_pending(tmp_path, "solo", [("Foo", "フー"), ("漢字", "カンジ")], "saved")
+    keys = iter([" ", curses.KEY_DOWN, " ", "e", "a", "\x1b"])
+    screens = []
+    monkeypatch.setattr(replay, "_key", lambda _screen: next(keys))
+    monkeypatch.setattr(replay, "_draw_lines", lambda _screen, lines, *_args: screens.append(lines))
+    assert not check.show_voice_check(_ReplayScreen(), tmp_path, "saved", 0)
+    registered = json.loads((tmp_path / "organizations" / "solo" / "voice_dictionary.json").read_text())
+    assert registered == {"Foo": "フー", "漢字": "カンジ"}
+    assert any("1件選択" in line for lines in screens for line in lines)
+    assert any("要確認・承認まで未適用" in line for lines in screens for line in lines)
+
+
+def test_voice_check_action_adds_candidates_visible_to_web(tmp_path, monkeypatch):
+    import studio.terminal_replay as replay
+    import studio.terminal_voice_check as check
+    from studio.sessions_ui import _pending_choices
+    from studio.voice_check import save_pending
+
+    _replay_fixture(tmp_path)
+    (tmp_path / "organizations" / "solo").mkdir(parents=True)
+    keys = iter(["c", "\x1b"])
+    screens = []
+    key = lambda _screen: next(keys)
+    monkeypatch.setattr(replay, "_key", key)
+    monkeypatch.setattr(replay, "_draw_lines", lambda _screen, lines, *_args: screens.append(lines))
+
+    def suggest(root, session, *, urls):
+        assert urls == ["http://voice.test"]
+        save_pending(root, "solo", [("Foo", "フー")], session)
+        return "solo", "mock/model", [("Foo", "フー")]
+
+    monkeypatch.setattr(check, "suggest_for_session", suggest)
+    run_check = check._run_check
+
+    def run_without_keys(*args):
+        monkeypatch.setattr(replay, "_key", lambda _screen: threading.Event().wait(0.001) or None)
+        try:
+            return run_check(*args)
+        finally:
+            monkeypatch.setattr(replay, "_key", key)
+
+    monkeypatch.setattr(check, "_run_check", run_without_keys)
+    assert not check.show_voice_check(_ReplayScreen(), tmp_path, "saved", 0, "http://voice.test")
+    assert _pending_choices(tmp_path, "saved") == [("Foo：→ フー", "Foo")]
+    assert any("1 件" in line and "mock/model" in line for lines in screens for line in lines)
+
+
+def test_voice_check_waits_for_inflight_request_before_exit(tmp_path, monkeypatch):
+    import studio.terminal_replay as replay
+    import studio.terminal_voice_check as check
+
+    entered, release, requested = threading.Event(), threading.Event(), threading.Event()
+    result = []
+
+    def suggest(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(5)
+        return "solo", "mock/model", []
+
+    monkeypatch.setattr(check, "suggest_for_session", suggest)
+    monkeypatch.setattr(replay, "_draw_lines", lambda *_args: None)
+
+    def key(_screen):
+        if entered.wait(0.01):
+            requested.set()
+            return "\x11"
+        return None
+
+    monkeypatch.setattr(replay, "_key", key)
+    worker = threading.Thread(target=lambda: result.append(
+        check._run_check(_ReplayScreen(), tmp_path, "saved", 0, "http://voice.test")
+    ))
+    worker.start()
+    try:
+        assert entered.wait(5)
+        assert requested.wait(5)
+        assert worker.is_alive()
+    finally:
+        release.set()
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert result[0][1:] == (True, True)
+
+
+def test_replay_without_timing_preserves_conversation_order(tmp_path):
+    from studio.terminal_replay import load_replay
+
+    _replay_fixture(tmp_path)
+    plan = load_replay(tmp_path, "saved")
+    assert not plan.timed
+    assert [(text.name, text.text) for text in plan.texts] == [
+        ("あなた", "質問"), ("話者", "**元の回答**")
+    ]
+    assert "一括表示" in plan.warnings[0]
+
+
+def test_replay_generates_missing_user_audio_and_reuses_it(tmp_path, monkeypatch):
+    import io
+    import wave
+    import studio.terminal_replay as replay
+    from studio import voice
+
+    audio = _replay_fixture(tmp_path)
+    events = [
+        {"kind": "turn_start", "t": 0, "turn": 1},
+        {"kind": "step_start", "t": 0.1, "turn": 1, "talent_id": "a", "name": "話者"},
+        {"kind": "step_done", "t": 0.2, "turn": 1, "talent_id": "a"},
+        {"kind": "utterance_text", "t": 0.2, "turn": 1, "file": "text_a.wav", "talent_id": "a",
+         "text": "元の回答", "text_only": True},
+        {"kind": "end", "t": 1},
+    ]
+    (audio / "timeline.jsonl").write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
+    wav_data = io.BytesIO()
+    with wave.open(wav_data, "wb") as wav:
+        wav.setparams((1, 2, 10, 0, "NONE", "not compressed"))
+        wav.writeframes(struct.pack("<4h", 1, 2, 3, 4))
+    synthesized = []
+    plans = []
+
+    def synthesize(text, entry, url):
+        synthesized.append((text, entry["speaker"], url))
+        return wav_data.getvalue()
+
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    monkeypatch.setattr(replay, "select_replay", lambda *_args: ("saved", False, False))
+    monkeypatch.setattr(replay, "_draw_lines", lambda *_args: None)
+    monkeypatch.setattr(replay, "_key", lambda _screen: threading.Event().wait(0.001) or None)
+    monkeypatch.setattr(replay, "show_replay", lambda _screen, plan, *_args: plans.append(plan) or False)
+
+    assert not replay.run_replay(_ReplayScreen(), tmp_path, 0, voicevox_url="http://voice.test")
+    assert synthesized == [("質問", 8, "http://voice.test")]
+    assert (audio / "u01_user.wav").read_bytes() == wav_data.getvalue()
+    assert plans[0].plays[0].file == "u01_user.wav"
+    assert plans[0].plays[0].start == 0
+    assert next(t.time for t in plans[0].texts if t.name == "話者") > 0.2
+    assert any("1 件" in warning for warning in plans[0].warnings)
+
+    monkeypatch.setattr(voice, "engine_available", lambda _url: pytest.fail("既存音声の再生成は不要"))
+    assert not replay.run_replay(_ReplayScreen(), tmp_path, 0, voicevox_url="http://voice.test")
+    assert len(synthesized) == 1
+
+
+def test_replay_regenerates_missing_answer_audio(tmp_path, monkeypatch):
+    import io
+    import wave
+    import studio.terminal_replay as replay
+    from studio import voice
+
+    audio = _replay_fixture(tmp_path)
+    org = tmp_path / "organizations" / "solo"
+    org.mkdir(parents=True)
+    (org / "voice_mapping.json").write_text(json.dumps({"a": {"speaker": 1}}), encoding="utf-8")
+    events = [
+        {"kind": "turn_start", "t": 0, "turn": 1},
+        {"kind": "step_start", "t": 1, "turn": 1, "talent_id": "a", "name": "話者"},
+        {"kind": "step_done", "t": 2, "turn": 1, "talent_id": "a"},
+        {"kind": "utterance_text", "t": 2, "turn": 1, "file": "01_a.wav", "talent_id": "a", "text": "回答"},
+        {"kind": "utterance", "t": 2, "file": "01_a.wav", "duration": 0.4},
+        {"kind": "end", "t": 3},
+    ]
+    (audio / "timeline.jsonl").write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
+    wav_data = io.BytesIO()
+    with wave.open(wav_data, "wb") as wav:
+        wav.setparams((1, 2, 10, 0, "NONE", "not compressed"))
+        wav.writeframes(struct.pack("<4h", 1, 2, 3, 4))
+    (audio / "u01_user.wav").write_bytes(wav_data.getvalue())
+    generated = []
+    plans = []
+
+    def synthesize(text, entry, url):
+        generated.append((text, entry["speaker"], url))
+        return wav_data.getvalue()
+
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    monkeypatch.setattr(replay, "select_replay", lambda *_args: ("saved", False, False))
+    monkeypatch.setattr(replay, "_draw_lines", lambda *_args: None)
+    monkeypatch.setattr(replay, "_key", lambda _screen: threading.Event().wait(0.001) or None)
+    monkeypatch.setattr(replay, "show_replay", lambda _screen, plan, *_args: plans.append(plan) or False)
+    assert not replay.run_replay(_ReplayScreen(), tmp_path, 0, voicevox_url="http://voice.test")
+    assert generated == [("回答", 1, "http://voice.test")]
+    assert (audio / "01_a.wav").read_bytes() == wav_data.getvalue()
+    assert any(play.file == "01_a.wav" for play in plans[0].plays)
+    assert (audio / "u01_user.wav").read_bytes() == wav_data.getvalue()
+
+
+def test_replay_recreates_existing_user_and_answer_audio(tmp_path, monkeypatch):
+    import io
+    import wave
+    import studio.terminal_replay as replay
+    from studio import voice
+
+    audio = _replay_fixture(tmp_path)
+    org = tmp_path / "organizations" / "solo"
+    org.mkdir(parents=True)
+    (org / "voice_mapping.json").write_text(json.dumps({"a": {"speaker": 1}}), encoding="utf-8")
+    events = [
+        {"kind": "turn_start", "t": 0, "turn": 1},
+        {"kind": "step_start", "t": 1, "turn": 1, "talent_id": "a", "name": "話者"},
+        {"kind": "step_done", "t": 2, "turn": 1, "talent_id": "a"},
+        {"kind": "utterance_text", "t": 2, "turn": 1, "file": "01_a.wav", "talent_id": "a", "text": "回答"},
+        {"kind": "utterance", "t": 2, "file": "01_a.wav", "duration": 0.4},
+        {"kind": "end", "t": 3},
+    ]
+    timeline = audio / "timeline.jsonl"
+    timeline.write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
+    original_timeline = timeline.read_bytes()
+
+    def wav_data(sample):
+        data = io.BytesIO()
+        with wave.open(data, "wb") as wav:
+            wav.setparams((1, 2, 10, 0, "NONE", "not compressed"))
+            wav.writeframes(struct.pack("<4h", *([sample] * 4)))
+        return data.getvalue()
+
+    old, new = wav_data(1), wav_data(2)
+    (audio / "u01_user.wav").write_bytes(old)
+    (audio / "01_a.wav").write_bytes(old)
+    generated, plans = [], []
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "synthesize", lambda text, entry, url: generated.append((text, entry["speaker"])) or new)
+    monkeypatch.setattr(replay, "select_replay", lambda *_args: ("saved", False, True))
+    monkeypatch.setattr(replay, "_draw_lines", lambda *_args: None)
+    monkeypatch.setattr(replay, "_key", lambda _screen: threading.Event().wait(0.001) or None)
+    monkeypatch.setattr(replay, "show_replay", lambda _screen, plan, *_args: plans.append(plan) or False)
+    assert not replay.run_replay(_ReplayScreen(), tmp_path, 0, voicevox_url="http://voice.test")
+    assert sorted(generated) == [("回答", 1), ("質問", 8)]
+    assert (audio / "u01_user.wav").read_bytes() == new
+    assert (audio / "01_a.wav").read_bytes() == new
+    assert timeline.read_bytes() == original_timeline
+    assert {play.file for play in plans[0].plays} == {"u01_user.wav", "01_a.wav"}
+    assert any("2 件" in warning for warning in plans[0].warnings)
+
+
+def test_replay_cannot_recreate_audio_without_timing(tmp_path, monkeypatch):
+    import studio.terminal_replay as replay
+
+    _replay_fixture(tmp_path)
+    plans = []
+    monkeypatch.setattr(replay, "select_replay", lambda *_args: ("saved", False, True))
+    monkeypatch.setattr(replay, "regenerate_audio", lambda *_args, **_kwargs: pytest.fail("記録なしでは生成しない"))
+    monkeypatch.setattr(replay, "show_replay", lambda _screen, plan, *_args: plans.append(plan) or False)
+    assert not replay.run_replay(_ReplayScreen(), tmp_path, 0)
+    assert any("音声を作り直せません" in warning for warning in plans[0].warnings)
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_replay_shows_live_regeneration_timeline(tmp_path, monkeypatch, force):
+    import io
+    import wave
+    import studio.terminal_replay as replay
+    from studio import voice
+
+    audio = _replay_fixture(tmp_path)
+    (audio / "timeline.jsonl").write_text(
+        json.dumps({"kind": "turn_start", "t": 0, "turn": 1}) + "\n"
+        + json.dumps({"kind": "end", "t": 1}), encoding="utf-8",
+    )
+    entered, release, shown = threading.Event(), threading.Event(), threading.Event()
+    errors = []
+    wav_data = io.BytesIO()
+    with wave.open(wav_data, "wb") as wav:
+        wav.setparams((1, 2, 10, 0, "NONE", "not compressed"))
+        wav.writeframes(struct.pack("<4h", 1, 2, 3, 4))
+
+    def synthesize(*_args):
+        entered.set()
+        assert release.wait(5)
+        return wav_data.getvalue()
+
+    def draw(_screen, lines, *_args):
+        if any("voice.test" in line and ">" in line for line in lines):
+            shown.set()
+
+    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    monkeypatch.setattr(replay, "select_replay", lambda *_args: ("saved", False, force))
+    monkeypatch.setattr(replay, "_draw_lines", draw)
+    monkeypatch.setattr(replay, "_key", lambda _screen: threading.Event().wait(0.01) or None)
+    monkeypatch.setattr(replay, "show_replay", lambda *_args: False)
+
+    def run():
+        try:
+            replay.run_replay(_ReplayScreen(), tmp_path, 0, voicevox_url="http://voice.test")
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert entered.wait(5)
+        assert shown.wait(5)
+    finally:
+        release.set()
+        worker.join(timeout=10)
+    assert not worker.is_alive() and not errors
+
+
+def test_regeneration_timeline_keeps_overlapping_engine_jobs_separate():
+    from studio.terminal_replay import _regeneration_timeline
+    from studio.voice_timeline import RegenerationTimeline
+
+    progress = RegenerationTimeline()
+    first = progress.begin("http://engine", "01_a.wav")
+    second = progress.begin("http://engine", "02_b.wav")
+    progress.finish(first, failed=True)
+    timeline = _regeneration_timeline(progress, ["http://engine"], {"a": "A", "b": "B"})
+    assert len(timeline.spans) == 2
+    assert timeline.spans[0].end is not None
+    assert timeline.spans[1].end is None
+    assert list(timeline.active) == [str(second)]
+
+
+def test_replay_reports_voice_engine_failure_and_remains_usable(tmp_path, monkeypatch):
+    import studio.terminal_replay as replay
+    from studio import voice
+
+    audio = _replay_fixture(tmp_path)
+    (audio / "timeline.jsonl").write_text(
+        json.dumps({"kind": "turn_start", "t": 0, "turn": 1}) + "\n"
+        + json.dumps({"kind": "end", "t": 1}), encoding="utf-8",
+    )
+    plans = []
+    monkeypatch.setattr(voice, "engine_available", lambda _url: False)
+    monkeypatch.setattr(replay, "select_replay", lambda *_args: ("saved", False, False))
+    monkeypatch.setattr(replay, "_draw_lines", lambda *_args: None)
+    monkeypatch.setattr(replay, "_key", lambda _screen: threading.Event().wait(0.001) or None)
+    monkeypatch.setattr(replay, "show_replay", lambda _screen, plan, *_args: plans.append(plan) or False)
+    assert not replay.run_replay(_ReplayScreen(), tmp_path, 0, voicevox_url="http://voice.test")
+    assert any("接続できない" in warning for warning in plans[0].warnings)
+    assert any("u01_user.wav" in warning for warning in plans[0].warnings)
+    assert not (audio / "u01_user.wav").exists()
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize(("key", "quit_requested"), [("\x1b", False), ("\x11", True)])
+def test_replay_cancels_audio_generation_before_returning(tmp_path, monkeypatch, key, quit_requested, force):
+    import studio.terminal_replay as replay
+    from studio.voice_regen import RegenResult
+
+    audio = _replay_fixture(tmp_path)
+    (audio / "timeline.jsonl").write_text(
+        json.dumps({"kind": "turn_start", "t": 0, "turn": 1}) + "\n"
+        + json.dumps({"kind": "end", "t": 1}), encoding="utf-8",
+    )
+    cancelled = threading.Event()
+
+    def regenerate(_root, _session_id, *, urls, force, cancel, progress):
+        assert cancel.wait(5)
+        cancelled.set()
+        return RegenResult(message="中止しました")
+
+    monkeypatch.setattr(replay, "select_replay", lambda *_args: ("saved", False, force))
+    monkeypatch.setattr(replay, "_draw_lines", lambda *_args: None)
+    monkeypatch.setattr(replay, "_key", lambda _screen: key)
+    monkeypatch.setattr(replay, "regenerate_audio", regenerate)
+    monkeypatch.setattr(replay, "show_replay", lambda *_args: pytest.fail("中止後に再生が開始された"))
+    assert replay.run_replay(_ReplayScreen(), tmp_path, 0, voicevox_url="http://voice.test") == quit_requested
+    assert cancelled.is_set()
+
+
+def test_replay_uses_recorded_times_and_utterance_navigation(tmp_path):
+    from studio.terminal_replay import load_replay
+
+    audio = _replay_fixture(tmp_path)
+    events = [
+        {"kind": "turn_start", "t": 0, "turn": 1},
+        {"kind": "step_start", "t": 1, "turn": 1, "talent_id": "a", "name": "話者"},
+        {"kind": "step_done", "t": 2, "turn": 1, "talent_id": "a", "elapsed": 1},
+        {"kind": "utterance_text", "t": 2, "turn": 1, "file": "01_a.wav", "talent_id": "a", "text": "元の回答"},
+        {"kind": "synth", "t": 2.1, "end": 2.5, "file": "01_a.wav", "engine": "http://192.0.2.1:50021"},
+        {"kind": "utterance", "t": 2.5, "file": "01_a.wav", "duration": 2},
+        {"kind": "speaker_play", "t": 3, "end": 4, "file": "01_a.wav", "offset": 0},
+        {"kind": "speaker_play", "t": 5, "end": 6, "file": "01_a.wav", "offset": 1},
+        {"kind": "speaker_play", "t": 7, "end": 8, "file": "02_a.wav", "offset": 0},
+        {"kind": "end", "t": 8},
+    ]
+    (audio / "timeline.jsonl").write_text("\n".join(json.dumps(event) for event in events), encoding="utf-8")
+    plan = load_replay(tmp_path, "saved")
+    assert [(t.time, t.text) for t in plan.texts] == [(0, "質問"), (2, "**元の回答**")]
+    assert [(p.start, p.end, p.offset) for p in plan.plays] == [(3, 4, 0), (5, 6, 1), (7, 8, 0)]
+    assert [(s.lane, s.start, s.end) for s in plan.spans] == [
+        ("LLM回答", 1, 2), ("http://192.0.2.1:50021", 2.1, 2.5)
+    ]
+    assert [s.label for s in plan.spans] == ["話者", "a"]
+    assert plan.texts[1].file == "01_a.wav"
+    assert plan.voice_names["a"] == "a"
+    assert plan.jump(3.1, 1) == 7
+    assert plan.jump(5.1, -1) == 3
+    assert plan.jump(7.1, -1) == 3
+    assert plan.jump(9.1, -1) == 7
+    assert any("01_a.wav" in warning and "音声がありません" in warning for warning in plan.warnings)
+
+
+def test_replay_ambiguous_timing_displays_complete_transcript(tmp_path):
+    from studio.terminal_replay import load_replay
+
+    audio = _replay_fixture(tmp_path)
+    events = [
+        {"kind": "turn_start", "t": 0, "turn": 1},
+        {"kind": "step_done", "t": 1, "turn": 1, "talent_id": "other"},
+        {"kind": "end", "t": 2},
+    ]
+    (audio / "timeline.jsonl").write_text("\n".join(json.dumps(event) for event in events), encoding="utf-8")
+    plan = load_replay(tmp_path, "saved")
+    assert [(text.time, text.text) for text in plan.texts] == [(0, "質問"), (0, "**元の回答**")]
+    assert any("一括表示" in warning for warning in plan.warnings)
+
+
+def test_replay_matches_repeated_speaker_steps_in_one_turn(tmp_path):
+    from studio.terminal_replay import load_replay
+    from studio.voice_timeline import replay_data
+
+    audio = _replay_fixture(tmp_path)
+    records = [
+        {"type": "session_meta", "organization": "solo", "talents": {"a": "話者", "b": "別の人"}},
+        {"type": "user_input", "text": "質問"},
+        {"type": "step", "talent_id": "a", "text": "無音の回答"},
+        {"type": "step", "talent_id": "a", "text": "一つ目"},
+        {"type": "step", "talent_id": "b", "text": "別の回答"},
+        {"type": "step", "talent_id": "a", "text": "二つ目"},
+    ]
+    events = [{"kind": "turn_start", "t": 0, "turn": 1}]
+    for stamp, tid, file, text in [
+        (1, "a", "", ""), (2, "a", "01_a.wav", "一つ目"),
+        (3, "b", "02_b.wav", "別の回答"), (4, "a", "03_a.wav", "二つ目"),
+    ]:
+        events.append({"kind": "step_done", "t": stamp, "turn": 1, "talent_id": tid})
+        if file:
+            events.append({"kind": "utterance_text", "t": stamp, "turn": 1, "talent_id": tid,
+                           "file": file, "text": text})
+    (tmp_path / "sessions" / "saved.jsonl").write_text(
+        "\n".join(json.dumps(record, ensure_ascii=False) for record in records), encoding="utf-8"
+    )
+    (audio / "timeline.jsonl").write_text(
+        "\n".join(json.dumps(event, ensure_ascii=False) for event in events), encoding="utf-8"
+    )
+    shared = replay_data(tmp_path, "saved")
+    assert len(shared["step_matches"]) == 4
+    assert any(e.get("text") == "無音の回答" and e.get("text_only") for e in shared["events"])
+    plan = load_replay(tmp_path, "saved")
+    assert [(text.time, text.text, text.file) for text in plan.texts] == [
+        (0, "質問", "u01_user.wav"), (1, "無音の回答", ""),
+        (2, "一つ目", "01_a.wav"), (3, "別の回答", "02_b.wav"),
+        (4, "二つ目", "03_a.wav"),
+    ]
+    assert not any("会話と時刻を対応できない" in warning for warning in plan.warnings)
+
+
+def test_replay_local_audio_seeks_and_stops_without_synthesis(tmp_path, monkeypatch):
+    import io
+    import wave
+    import studio.terminal_replay as replay
+
+    audio = _replay_fixture(tmp_path)
+    with wave.open(str(audio / "01_a.wav"), "wb") as wav:
+        wav.setparams((1, 2, 10, 0, "NONE", "not compressed"))
+        wav.writeframes(struct.pack("<20h", *range(20)))
+    plan = replay.ReplayPlan("saved", "solo", audio, [], [],
+                             [replay.ReplayPlay(3, 4, "01_a.wav")], [], [], 4, True, {})
+    captured = []
+
+    class Process:
+        def __init__(self, command, **_kwargs):
+            self.path = Path(command[-1])
+            captured.append(self.path.read_bytes())
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr(replay, "_find_player", lambda: ["local-player"])
+    monkeypatch.setattr(replay.subprocess, "Popen", Process)
+    player = replay.LocalAudio(plan)
+    player.sync(3.5, True)
+    temporary = next(iter(player.running.values()))[1]
+    with wave.open(io.BytesIO(captured[0]), "rb") as wav:
+        assert struct.unpack("<5h", wav.readframes(5)) == (5, 6, 7, 8, 9)
+    player.stop()
+    assert not temporary.exists()
+    assert not player.running
+
+
+def test_replay_rejects_audio_paths_outside_session(tmp_path):
+    from studio.terminal_replay import load_replay
+
+    audio = _replay_fixture(tmp_path)
+    (audio / "timeline.jsonl").write_text(
+        json.dumps({"kind": "utterance_text", "t": 0, "file": "../secret.wav", "talent_id": "a"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="不正な音声"):
+        load_replay(tmp_path, "saved")
+
+
+@pytest.mark.parametrize("use_color", [False, True])
+def test_replay_timeline_uses_live_colors_and_voice_labels(tmp_path, monkeypatch, use_color):
+    import curses
+    import types
+    import studio.terminal_replay as replay
+
+    plan = replay.ReplayPlan(
+        "saved", "solo", tmp_path, [],
+        [replay.ReplaySpan("LLM回答", "話者", 0.5, 2),
+         replay.ReplaySpan("http://192.0.2.1:50021", "a", 1, 3)],
+        [replay.ReplayPlay(1.5, 4, "01_a.wav")],
+        ["http://192.0.2.1:50021"], [], 5, True, {"a": "話者"}, {"a": "a"},
+    )
+    clock = iter([0.0, 0.0, 2.0])
+    keys = iter([curses.KEY_F5, "\x1b"])
+    frames = []
+
+    class Screen:
+        def getmaxyx(self): return 24, 100
+        def get_wch(self): return next(keys)
+
+    monkeypatch.setattr(replay, "time", types.SimpleNamespace(monotonic=lambda: next(clock)))
+    monkeypatch.setattr(replay, "_find_player", lambda: None)
+    monkeypatch.setattr(curses, "termattrs", lambda: 0)
+    monkeypatch.setattr(replay, "_draw_lines", lambda _s, lines, _r, overlays: frames.append((lines, overlays)))
+    colors = (0x100, 0x200, 0x300, 0x400, 0x500, 0x600) if use_color else ()
+    assert not replay.show_replay(Screen(), plan, 0, name_colors=colors)
+    lines, overlays = frames[-1]
+    colored = [entry for entries in overlays.values() for entry in entries]
+    if use_color:
+        assert [attr for _, _, attr in colored] == [colors[3], colors[0], colors[4]]
+        assert any(">" in text for _, text, _ in colored)
+    else:
+        assert not colored
+    assert any("話者" in line for line in lines if "LLM 回答" in line)
+    assert any("a" in line for line in lines if "192.0.2.1" in line)
+    assert any("a" in line for line in lines if "スピーカー再生" in line)
+    assert any(">" in line for line in lines)
+
+
+def test_replay_highlights_only_the_playing_answer(tmp_path, monkeypatch):
+    import curses
+    import types
+    import studio.terminal_replay as replay
+
+    plan = replay.ReplayPlan(
+        "saved", "solo", tmp_path,
+        [replay.ReplayText(0, "話者", "古い回答", "01_a.wav"),
+         replay.ReplayText(1, "話者", "再生中の回答", "02_a.wav")],
+        [], [replay.ReplayPlay(2, 4, "02_a.wav")], [], [], 5, True, {"a": "話者"},
+    )
+    clock = iter([0.0, 0.0, 3.0, 3.0])
+    keys = iter([None, " ", "\x1b"])
+    frames = []
+
+    class Screen:
+        def getmaxyx(self): return 24, 100
+        def get_wch(self): return next(keys)
+
+    class Audio:
+        def __init__(self, _plan):
+            self.running = {}
+            self.warnings = []
+        def sync(self, position, playing):
+            self.running = {0: None} if playing and 2 <= position < 4 else {}
+        def stop(self):
+            self.running.clear()
+
+    monkeypatch.setattr(replay, "LocalAudio", Audio)
+    monkeypatch.setattr(replay, "time", types.SimpleNamespace(monotonic=lambda: next(clock)))
+    monkeypatch.setattr(curses, "termattrs", lambda: 0)
+    monkeypatch.setattr(replay, "_draw_lines", lambda _s, lines, _r, overlays: frames.append((lines, overlays)))
+    assert not replay.show_replay(Screen(), plan, 0, heading_color=0x100)
+    active = [text for entries in frames[1][1].values() for _, text, attr in entries if attr == 0x100]
+    assert "話者: 再生中の回答" in active
+    assert "話者: 古い回答" not in active
+    stopped = [text for entries in frames[2][1].values() for _, text, attr in entries if attr == 0x100]
+    assert "話者: 再生中の回答" not in stopped
+
+
+def test_replay_small_terminal_shows_resize_guidance(tmp_path, monkeypatch):
+    import curses
+    import studio.terminal_replay as replay
+
+    plan = replay.ReplayPlan("saved", "solo", tmp_path, [], [], [], [], [], 0, False, {})
+    frames = []
+
+    class Screen:
+        def getmaxyx(self): return 5, 12
+        def get_wch(self): return "\x1b"
+
+    monkeypatch.setattr(replay, "_find_player", lambda: None)
+    monkeypatch.setattr(curses, "termattrs", lambda: 0)
+    monkeypatch.setattr(replay, "_draw_lines", lambda _s, lines, _r, overlays: frames.append((lines, overlays)))
+    assert not replay.show_replay(Screen(), plan, 0, 0x100, (0x100,) * 6)
+    assert "端末を広げてください" in frames[0][0][0]
+    assert frames[0][1] == {}
+
+
+def test_live_highlight_tracks_queued_file_not_just_speaker(monkeypatch):
+    import curses
+    import studio.terminal_ui as terminal_ui
+
+    class Screen:
+        def __init__(self): self.writes = []
+        def move(self, *_args): pass
+        def clrtoeol(self): pass
+        def addstr(self, y, x, text, attr=0): self.writes.append((y, x, text, attr))
+        def noutrefresh(self): pass
+
+    monkeypatch.setattr(curses, "doupdate", lambda: None)
+    monkeypatch.setattr(curses, "termattrs", lambda: 0)
+    model = TerminalModel()
+    for file, text in (("01_a.wav", "古い回答"), ("02_a.wav", "再生中の回答")):
+        model.apply(EngineEvent("step_start", {"talent_id": "a", "display_name": "話者"}))
+        model.apply(EngineEvent("ui_voice_queued", {"talent_id": "a", "file": file}))
+        model.apply(EngineEvent("step_done", {"talent_id": "a", "text": text}))
+    model.apply(VoiceProgress("play_start", "a", "a", file="02_a.wav"))
+    screen = Screen()
+    draw(screen, model, layout(24, 80, True, 1), "", 0, heading_color=0x100)
+    emphasized = [text for _, _, text, attr in screen.writes if attr == 0x100]
+    assert "話者: 再生中の回答" in emphasized
+    assert "話者: 古い回答" not in emphasized
+    model.apply(VoiceProgress("play_stop", "a", "a", file="02_a.wav"))
+    screen = Screen()
+    draw(screen, model, layout(24, 80, True, 1), "", 0, heading_color=0x100)
+    assert "話者: 再生中の回答" not in [text for _, _, text, attr in screen.writes if attr == 0x100]
+
+
+@pytest.mark.parametrize(("key", "force"), [("\n", False), ("r", True), ("R", True)])
+def test_replay_filter_selects_organization_and_workflow(tmp_path, monkeypatch, key, force):
+    import curses
+    import studio.terminal_replay as replay
+
+    _replay_fixture(tmp_path, "one")
+    other = tmp_path / "sessions" / "two.jsonl"
+    other.write_text(json.dumps({"type": "session_meta", "organization": "other", "workflow": "other-wf"}), encoding="utf-8")
+    keys = iter([curses.KEY_DOWN, "\n", curses.KEY_DOWN, "\n", key])
+
+    class Screen:
+        def getmaxyx(self):
+            return 24, 80
+
+        def get_wch(self):
+            return next(keys)
+
+    monkeypatch.setattr(replay, "_draw_lines", lambda *_args: None)
+    assert replay.select_replay(Screen(), tmp_path, 0) == ("two", False, force)
+
+
+def test_replay_selector_opens_voice_check_for_selected_session(tmp_path, monkeypatch):
+    import studio.terminal_replay as replay
+    import studio.terminal_voice_check as check
+
+    _replay_fixture(tmp_path)
+    keys = iter(["\n", "\n", "c", "\n"])
+    opened = []
+    monkeypatch.setattr(replay, "_draw_lines", lambda *_args: None)
+    monkeypatch.setattr(replay, "_key", lambda _screen: next(keys))
+    monkeypatch.setattr(check, "show_voice_check", lambda _screen, root, session, reserved, url: (
+        opened.append((root, session, reserved, url)) or False
+    ))
+    assert replay.select_replay(_ReplayScreen(), tmp_path, 0, "http://voice.test") == ("saved", False, False)
+    assert opened == [(tmp_path, "saved", 0, "http://voice.test")]
+
+
+def test_terminal_replay_waits_for_voice_and_never_calls_llm(studio_root, monkeypatch):
+    import curses
+    import studio.terminal_replay as replay
+    import studio.terminal_ui as terminal_ui
+
+    keys: queue.Queue[str] = queue.Queue()
+    draining, release, opened = threading.Event(), threading.Event(), threading.Event()
+    errors = []
+
+    class Screen:
+        def keypad(self, _enabled): pass
+        def timeout(self, _milliseconds): pass
+        def getmaxyx(self): return 24, 80
+        def redrawwin(self): pass
+        def get_wch(self):
+            try:
+                return keys.get(timeout=0.02)
+            except queue.Empty:
+                raise curses.error()
+
+    class Voice:
+        on_progress = None
+        def drain(self):
+            draining.set()
+            if not release.wait(5):
+                raise TimeoutError("音声の待機が終わりません")
+        def cancel(self): pass
+        def close(self, *, wait=True): pass
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("再生でLLMを呼び出しました")
+
+    monkeypatch.setattr(curses, "raw", lambda: None)
+    monkeypatch.setattr(terminal_ui, "initialize_heading_color", lambda _model: 0)
+    monkeypatch.setattr(terminal_ui, "initialize_name_colors", lambda: ())
+    monkeypatch.setattr(terminal_ui, "draw", lambda *_args: None)
+    monkeypatch.setattr("MultiRoleStudio.create_voice_reader", lambda *_args: Voice())
+    monkeypatch.setattr(terminal_ui.SessionEngine, "run_turn", forbidden)
+    monkeypatch.setattr(replay, "run_replay", lambda *_args: opened.set() or False)
+    args = argparse.Namespace(
+        voice=True, voicevox_url=None, stream=False, no_user_context=True,
+        no_user_context_rag=True, web_search=False, mapping=None, reserve_lines=1,
+    )
+
+    def run():
+        try:
+            terminal_ui.run_terminal(Screen(), load_session_context("solo", studio_root), args)
+        except BaseException as exc:
+            errors.append(exc)
+
+    controller = threading.Thread(target=run)
+    controller.start()
+    try:
+        for key in "/replay\n":
+            keys.put(key)
+        assert draining.wait(5)
+        assert not opened.is_set()
+        release.set()
+        assert opened.wait(5)
+    finally:
+        release.set()
+        keys.put("\x11")
+        controller.join(timeout=10)
+    assert not controller.is_alive()
+    assert not errors
 
 
 def test_call_context_preserves_full_conversation_and_recent_turn():
@@ -183,6 +997,467 @@ def test_terminal_keeps_generation_synthesis_and_playback_independent():
     assert (model.playing, model.spoken) == ("前の人", "再生中の文")
     model.apply(VoiceProgress("play_stop", "a", "前の人"))
     assert not model.playing and not model.spoken
+
+
+def test_timeline_matches_web_lane_order_and_labels():
+    timeline = TerminalTimeline()
+    engine_a = "http://192.168.10.101:50021"
+    engine_b = "http://192.168.10.102:50021"
+    timeline.apply(EngineEvent("ui_voice_engines", {"engines": [engine_a, engine_b]}), 9)
+    timeline.apply(EngineEvent("turn_start", {}), 10)
+    timeline.apply(EngineEvent("phase_start", {"phase_type": "serial"}), 10)
+    timeline.apply(EngineEvent("step_start", {"talent_id": "m", "display_name": "みどり"}), 11)
+    timeline.apply(EngineEvent("step_done", {"talent_id": "m"}), 14)
+    timeline.apply(EngineEvent("step_start", {"talent_id": "a", "display_name": "あかり"}), 15)
+    timeline.apply(VoiceProgress("play_start", "m", "みどり"), 16)
+    timeline.apply(VoiceProgress("synth_start", "a", "あかり", engine=engine_b), 17)
+    timeline.apply(VoiceProgress("synth_start", "m", "みどり", engine=engine_a), 18)
+    lines = timeline.lines(140, 20)
+    lanes = [line for line in lines if "|" in line]
+    assert [line.split("|")[0].strip() for line in lanes] == [
+        "LLM 回答", "192.168.10.101", "192.168.10.102", "スピーカー再生",
+    ]
+    assert "みどり" in lanes[0] and "あかり" in lanes[0]
+    assert ">" in lanes[0] and ">" in lanes[1] and ">" in lanes[2] and ">" in lanes[3]
+    assert not any(line.startswith(("合成1:", "合成2:")) for line in lines)
+    timeline.apply(EngineEvent("step_done", {"talent_id": "a"}), 19)
+    timeline.apply(VoiceProgress("synth_stop", "a", "あかり", engine=engine_b), 20)
+    timeline.apply(VoiceProgress("synth_stop", "m", "みどり", engine=engine_a), 20)
+    timeline.apply(VoiceProgress("play_stop", "m", "みどり"), 20)
+    timeline.apply(EngineEvent("ui_turn_done", {}), 21)
+    assert not timeline.active
+    assert "10.0秒" in timeline.lines(60, 100)[0]
+
+
+def test_timeline_hides_roles_in_live_and_replay_bars(tmp_path):
+    from studio.terminal_replay import ReplayPlan, ReplaySpan, _timeline_render
+
+    timeline = TerminalTimeline()
+    timeline.apply(EngineEvent("turn_start", {}), 0)
+    timeline.apply(EngineEvent("step_start", {"talent_id": "a", "display_name": "あかり（司会）"}), 1)
+    timeline.apply(EngineEvent("step_done", {"talent_id": "a"}), 5)
+    live = next(line for line in timeline.lines(100, 5) if line.startswith("LLM 回答"))
+    plan = ReplayPlan("s", "", tmp_path, [], [ReplaySpan("LLM回答", "あかり（司会）", 1, 5)],
+                      [], [], [], 5, True, {})
+    replay = next(line.text for line in _timeline_render(plan, 5, 100) if line.text.startswith("LLM 回答"))
+    for line in (live, replay):
+        assert "あかり" in line
+        assert "司会" not in line
+        assert line.split("|")[0].strip() == "LLM 回答"
+
+
+def test_timeline_zoom_follows_and_scrolls_without_compressing():
+    import curses
+    from studio.terminal_ui import TimelineViewport
+
+    timeline = TerminalTimeline()
+    timeline.started = 0
+    for label, start, end in [("A", 0, 10), ("B", 45, 55), ("C", 80, 90)]:
+        timeline.start(label, "LLM回答", label, start)
+        timeline.stop(label, end)
+    timeline.start("D", "LLM回答", "D", 95)
+    viewport = TimelineViewport()
+    assert viewport.interval(100) == (0, 100)
+    assert viewport.handle(curses.KEY_F8, 100)
+    assert viewport.interval(100) == (50, 100)
+    lines = timeline.lines(100, 100)
+    zoomed = timeline.render(100, 100, viewport)
+    assert "0.0〜100.0" in lines[0]
+    assert "50.0〜100.0" in zoomed[0].text
+    lane = next(line.text for line in zoomed if line.text.startswith("LLM 回答"))
+    assert all(name in lane for name in ("B", "C", "D"))
+    assert "A" not in lane and ">" in lane
+    viewport.handle("\x02", 100)
+    assert viewport.interval(100) == (25, 75)
+    assert viewport.interval(200) == (25, 75)
+    lane = next(line.text for line in timeline.render(100, 200, viewport) if line.text.startswith("LLM 回答"))
+    assert "B" in lane and "C" not in lane and "D" not in lane and ">" not in lane
+    viewport.handle(curses.KEY_F11, 200)
+    assert viewport.interval(200) == (150, 200)
+    viewport.handle(curses.KEY_F7, 200)
+    assert viewport.interval(200) == (100, 200)
+    viewport.handle(curses.KEY_F7, 200)
+    assert viewport.interval(200) == (0, 200)
+
+
+def test_timeline_zoom_clips_open_replay_bars(tmp_path):
+    import curses
+    from studio.terminal_replay import ReplayPlan, ReplaySpan, _timeline_render
+    from studio.terminal_ui import TimelineViewport
+
+    plan = ReplayPlan("s", "", tmp_path, [], [ReplaySpan("LLM回答", "A", 0, 200)],
+                      [], [], [], 200, True, {})
+    viewport = TimelineViewport()
+    viewport.handle(curses.KEY_F8, 100)
+    viewport.handle("\x02", 100)
+    viewport.handle("\x02", 100)
+    lines = _timeline_render(plan, 100, 100, viewport)
+    lane = next(line.text for line in lines if line.text.startswith("LLM 回答"))
+    assert "0.0〜50.0" in lines[0].text
+    assert "A" in lane and ">" not in lane
+    viewport.handle("\x06", 100)
+    viewport.handle("\x06", 100)
+    lane = next(line.text for line in _timeline_render(plan, 100, 100, viewport) if line.text.startswith("LLM 回答"))
+    assert ">" in lane
+    assert viewport.left is None
+
+
+def test_replay_timeline_zoom_keeps_arrow_keys_for_utterances(tmp_path, monkeypatch):
+    import curses
+    import types
+    import studio.terminal_replay as replay
+
+    plan = replay.ReplayPlan(
+        "s", "", tmp_path, [], [], [replay.ReplayPlay(5, 6, "01_a.wav"), replay.ReplayPlay(10, 11, "02_a.wav")],
+        [], [], 20, True, {},
+    )
+    keys = iter([curses.KEY_F5, curses.KEY_F8, curses.KEY_RIGHT,
+                 "\x02", "\x06", "\x02", curses.KEY_F11, "\x1b"])
+    frames = []
+
+    class Screen:
+        def getmaxyx(self): return 24, 100
+        def get_wch(self): return next(keys)
+
+    monkeypatch.setattr(replay, "time", types.SimpleNamespace(monotonic=lambda: 0.0))
+    monkeypatch.setattr(replay, "_find_player", lambda: None)
+    monkeypatch.setattr(curses, "termattrs", lambda: 0)
+    monkeypatch.setattr(replay, "_draw_lines", lambda _s, lines, *_args: frames.append(lines))
+    assert not replay.show_replay(Screen(), plan, 0)
+    assert any("0.0〜1.0" in line for line in frames[2])
+    assert any("4.0〜5.0" in line for line in frames[3])
+    assert any("3.5〜4.5" in line for line in frames[4])
+    assert any("4.0〜5.0" in line for line in frames[5])
+    assert any("3.5〜4.5" in line for line in frames[6])
+    assert any("4.0〜5.0" in line for line in frames[7])
+
+
+def test_timeline_reconstructs_overlapping_parallel_answers_after_completion():
+    timeline = TerminalTimeline()
+    timeline.apply(EngineEvent("turn_start", {}), 10)
+    timeline.apply(EngineEvent("phase_start", {"phase_type": "parallel"}), 11)
+    timeline.apply(EngineEvent("step_start", {"talent_id": "a", "display_name": "あかり"}), 20)
+    assert not timeline.spans
+    timeline.apply(EngineEvent("step_done", {
+        "talent_id": "a", "display_name": "あかり", "elapsed": 8.0,
+    }), 20)
+    timeline.apply(EngineEvent("step_start", {"talent_id": "b", "display_name": "みどり"}), 20)
+    timeline.apply(EngineEvent("step_done", {
+        "talent_id": "b", "display_name": "みどり", "elapsed": 6.0,
+    }), 20)
+    lanes = [line for line in timeline.lines(100, 20) if "|" in line]
+    assert lanes[0].startswith("LLM 回答") and "あかり" in lanes[0]
+    assert not lanes[1].split("|")[0].strip() and "みどり" in lanes[1]
+    assert lanes[2].startswith("スピーカー再生")
+
+
+def test_timeline_keeps_adjacent_engine_activity_on_one_row():
+    timeline = TerminalTimeline()
+    engine = "http://192.168.1.41:50021"
+    timeline.apply(EngineEvent("ui_voice_engines", {"engines": [engine]}), 100)
+    timeline.apply(EngineEvent("turn_start", {}), 100)
+    timeline.apply(EngineEvent("step_start", {"talent_id": "a", "display_name": "A"}), 100)
+    timeline.apply(VoiceProgress("synth_start", "a", "A", engine=engine), 101)
+    timeline.apply(VoiceProgress("synth_stop", "a", "A", engine=engine), 101.1)
+    timeline.apply(VoiceProgress("synth_start", "b", "B", engine=engine), 101.1)
+    timeline.apply(VoiceProgress("synth_stop", "b", "B", engine=engine), 101.2)
+    lanes = [line for line in timeline.lines(80, 200) if "|" in line]
+    assert [line.split("|")[0].strip() for line in lanes] == [
+        "LLM 回答", "192.168.1.41", "スピーカー再生",
+    ]
+
+
+def test_timeline_groups_playback_by_utterance_and_keeps_long_gaps():
+    timeline = TerminalTimeline()
+    timeline.apply(EngineEvent("turn_start", {}), 100)
+    for kind, file, when in [
+        ("play_start", "01_a.wav", 101), ("play_stop", "01_a.wav", 104),
+        ("play_start", "01_a.wav", 104.1), ("play_stop", "01_a.wav", 107),
+        ("play_start", "01_a.wav", 109), ("play_stop", "01_a.wav", 112),
+        ("play_start", "02_a.wav", 113), ("play_stop", "02_a.wav", 116),
+    ]:
+        timeline.apply(VoiceProgress(kind, "a", "あかり", file=file), when)
+    spans = [span for span in timeline.spans if span.lane == "再生"]
+    assert [(span.start, span.end, span.label) for span in spans] == [
+        (101, 107, "あかり"), (109, 112, ""), (113, 116, "あかり"),
+    ]
+    playback = next(line for line in timeline.lines(160, 117) if line.startswith("スピーカー再生"))
+    assert playback.count("あかり") == 2
+    assert "  " in playback.split("|")[1]
+
+
+def test_timeline_uses_playback_event_time_when_delivery_is_delayed(monkeypatch):
+    monkeypatch.setattr("studio.terminal_ui.time.monotonic", lambda: 200.0)
+    model = TerminalModel()
+    model.timeline.apply(EngineEvent("turn_start", {}), 100)
+    model.apply(VoiceProgress("play_start", "a", "あかり", file="01_a.wav", timestamp=101))
+    model.apply(VoiceProgress("play_stop", "a", "あかり", file="01_a.wav", timestamp=104))
+    model.apply(VoiceProgress("play_start", "a", "あかり", file="01_a.wav", timestamp=110))
+    model.apply(VoiceProgress("play_stop", "a", "あかり", file="01_a.wav", timestamp=112))
+    spans = [span for span in model.timeline.spans if span.lane == "再生"]
+    assert [(span.start, span.end) for span in spans] == [(101, 104), (110, 112)]
+
+
+def test_timeline_displays_engine_hostname_and_wraps_long_addresses():
+    timeline = TerminalTimeline()
+    timeline.apply(EngineEvent("ui_voice_engines", {
+        "engines": ["http://voice.example.com:50021", "http://[2001:db8:1234:5678:9abc:def0:1234:5678]:50021"],
+    }), 10)
+    lines = timeline.lines(39, 10)
+    assert any(line.startswith("voice.example.com") and "|" in line for line in lines)
+    ipv6 = next(i for i, line in enumerate(lines) if line.startswith("[2001:"))
+    assert "|" in lines[ipv6]
+    assert lines[ipv6].split("|")[0].strip() + lines[ipv6 + 1] == "[2001:db8:1234:5678:9abc:def0:1234:5678]"
+
+
+def test_terminal_timeline_toggle_works_during_generation(studio_root: Path, monkeypatch):
+    import curses
+    import studio.terminal_ui as terminal_ui
+
+    keys: queue.Queue[str | int] = queue.Queue()
+    snapshots: queue.Queue[tuple[bool, bool, bool]] = queue.Queue()
+    started, release, panned = threading.Event(), threading.Event(), threading.Event()
+    errors: list[BaseException] = []
+    received: list[str] = []
+
+    class Screen:
+        def keypad(self, _enabled):
+            pass
+
+        def timeout(self, _milliseconds):
+            pass
+
+        def getmaxyx(self):
+            return 20, 80
+
+        def get_wch(self):
+            try:
+                return keys.get(timeout=0.02)
+            except queue.Empty:
+                raise curses.error()
+
+    def run_turn(_self, text, **_kwargs):
+        received.append(text)
+        yield EngineEvent("turn_start", {"turn": 1})
+        yield EngineEvent("step_start", {"talent_id": "a", "display_name": "A"})
+        started.set()
+        assert release.wait(timeout=5)
+
+    def capture_draw(_screen, model, *_args):
+        snapshots.put((model.show_timeline, bool(model.generating), model.timeline_viewport.seconds is not None))
+
+    handle_viewport = terminal_ui.TimelineViewport.handle
+
+    def handle_key(viewport, key, end):
+        handled = handle_viewport(viewport, key, end)
+        if key == "\x06" and handled:
+            panned.set()
+        return handled
+
+    monkeypatch.setattr(terminal_ui.SessionEngine, "run_turn", run_turn)
+    monkeypatch.setattr(terminal_ui.TimelineViewport, "handle", handle_key)
+    monkeypatch.setattr(curses, "raw", lambda: None)
+    monkeypatch.setattr(terminal_ui, "initialize_heading_color", lambda _model: 0)
+    monkeypatch.setattr(terminal_ui, "initialize_name_colors", lambda: ())
+    monkeypatch.setattr(terminal_ui, "draw", capture_draw)
+    args = argparse.Namespace(
+        voice=False, voicevox_url=None, stream=False, no_user_context=True,
+        no_user_context_rag=True, web_search=False, mapping=None, reserve_lines=1,
+    )
+
+    def run():
+        try:
+            terminal_ui.run_terminal(Screen(), load_session_context("solo", studio_root), args)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def wait_for(expected):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                if snapshots.get(timeout=0.1) == expected:
+                    return
+            except queue.Empty:
+                continue
+        pytest.fail(f"画面が {expected} になりませんでした")
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        for key in "test\n":
+            keys.put(key)
+        assert started.wait(timeout=5)
+        wait_for((False, True, False))
+        keys.put(curses.KEY_F5)
+        wait_for((True, True, False))
+        keys.put(curses.KEY_F8)
+        wait_for((True, True, True))
+        keys.put("\x06")
+        assert panned.wait(timeout=5)
+        keys.put("\x14")
+        wait_for((False, True, True))
+        assert received == ["test"]
+    finally:
+        release.set()
+        keys.put("\x11")
+        worker.join(timeout=10)
+    assert not worker.is_alive()
+    assert not errors
+
+
+def test_terminal_timeline_follows_call_session(studio_root: Path, monkeypatch):
+    import curses
+    import studio.terminal_ui as terminal_ui
+
+    shutil.copytree(studio_root / "organizations" / "solo", studio_root / "organizations" / "z_other")
+    keys: queue.Queue[str] = queue.Queue()
+    snapshots: queue.Queue[tuple[str, bool, int, int]] = queue.Queue()
+    errors: list[BaseException] = []
+
+    class Screen:
+        def keypad(self, _enabled):
+            pass
+
+        def timeout(self, _milliseconds):
+            pass
+
+        def getmaxyx(self):
+            return 24, 100
+
+        def get_wch(self):
+            try:
+                return keys.get(timeout=0.02)
+            except queue.Empty:
+                raise curses.error()
+
+    def capture_draw(_screen, model, _size, _text, _cursor, _heading, _colors, ctx, _switching):
+        snapshots.put((ctx.org_id, model.busy, id(model.timeline), len(model.timeline.spans)))
+
+    monkeypatch.setattr(curses, "raw", lambda: None)
+    monkeypatch.setattr(terminal_ui, "initialize_heading_color", lambda _model: 0)
+    monkeypatch.setattr(terminal_ui, "initialize_name_colors", lambda: ())
+    monkeypatch.setattr(terminal_ui, "draw", capture_draw)
+    monkeypatch.setattr(terminal_ui, "draw_call_form", lambda *_args: None)
+    args = argparse.Namespace(
+        voice=False, voicevox_url=None, stream=False, no_user_context=True,
+        no_user_context_rag=True, web_search=False, mapping=None, reserve_lines=1,
+    )
+
+    def run():
+        try:
+            terminal_ui.run_terminal(Screen(), load_session_context("solo", studio_root), args)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def wait_for(org):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                snapshot = snapshots.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if snapshot[0] == org and not snapshot[1] and snapshot[3]:
+                return snapshot
+        pytest.fail(f"{org} のタイムラインが表示されませんでした")
+
+    def send(text):
+        for key in text:
+            keys.put(key)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        send("parent\n")
+        parent = wait_for("solo")
+        send("/call z_other -\n\ntopic\n\n")
+        child = wait_for("z_other")
+        assert child[2] != parent[2]
+        send("/return\n")
+        restored = wait_for("solo")
+        assert restored[2:] == parent[2:]
+    finally:
+        keys.put("\x11")
+        worker.join(timeout=10)
+    assert not worker.is_alive()
+    assert not errors
+
+
+@pytest.mark.parametrize("voice", [False, True])
+def test_timeline_view_keeps_input_and_voice_status(monkeypatch, voice):
+    class Screen:
+        def __init__(self):
+            self.written: dict[int, str] = {}
+
+        def move(self, y, x):
+            assert 0 <= y < 19
+            assert 0 <= x < 80
+
+        def clrtoeol(self):
+            pass
+
+        def addstr(self, y, x, text, *_args):
+            assert x + cell_width(text) < 80
+            self.written[y] = text
+
+        def noutrefresh(self):
+            pass
+
+    monkeypatch.setattr("studio.terminal_ui.curses.doupdate", lambda: None)
+    monkeypatch.setattr("studio.terminal_ui.curses.termattrs", lambda: 0)
+    screen = Screen()
+    model = TerminalModel()
+    model.show_timeline = True
+    model.apply(EngineEvent("turn_start", {}))
+    model.apply(EngineEvent("step_start", {"talent_id": "a", "display_name": "あかり"}))
+    draw(screen, model, layout(20, 80, voice, 1), "質問", 2)
+    lines = list(screen.written.values())
+    assert any("[タイムライン]" in line for line in lines)
+    assert any("LLM 回答" in line and ">" in line for line in lines)
+    assert any("> 質問" in line for line in lines)
+    assert any("[読み上げ]" in line for line in lines) == voice
+
+
+@pytest.mark.parametrize("use_color", [False, True])
+def test_timeline_colors_only_activity_bars(monkeypatch, use_color):
+    class Screen:
+        def __init__(self):
+            self.writes: list[tuple[int, int, str, int]] = []
+
+        def move(self, y, x):
+            assert 0 <= y < 19 and 0 <= x < 80
+
+        def clrtoeol(self):
+            pass
+
+        def addstr(self, y, x, text, attr=0):
+            assert x + cell_width(text) < 80
+            self.writes.append((y, x, text, attr))
+
+        def noutrefresh(self):
+            pass
+
+    monkeypatch.setattr("studio.terminal_ui.curses.doupdate", lambda: None)
+    monkeypatch.setattr("studio.terminal_ui.curses.termattrs", lambda: 0)
+    monkeypatch.setattr("studio.terminal_ui.time.monotonic", lambda: 20.0)
+    model = TerminalModel()
+    model.show_timeline = True
+    timeline = model.timeline
+    timeline.apply(EngineEvent("ui_voice_engines", {"engines": ["http://192.168.1.1:50021"]}), 10)
+    timeline.apply(EngineEvent("turn_start", {}), 10)
+    timeline.apply(EngineEvent("step_start", {"talent_id": "a", "display_name": "あかり"}), 11)
+    timeline.apply(VoiceProgress("synth_start", "a", "あかり", engine="http://192.168.1.1:50021"), 13)
+    timeline.apply(VoiceProgress("play_start", "a", "あかり"), 15)
+    colors = (0x100, 0x200, 0x300, 0x400, 0x500, 0x600) if use_color else ()
+    screen = Screen()
+    draw(screen, model, layout(20, 80, True, 1), "", 0, name_colors=colors)
+    colored = [entry for entry in screen.writes if entry[3]]
+    if not use_color:
+        assert not colored
+        assert any("192.168.1.1" in text for _, _, text, _ in screen.writes)
+    else:
+        assert [attr for _, _, _, attr in colored] == [colors[3], colors[0], colors[4]]
+        assert all(x > 0 and ">" in text for _, x, text, _ in colored)
+        assert all("あかり" in text for _, _, text, _ in colored)
 
 
 @pytest.mark.parametrize("rows,columns,voice", [(20, 80, True), (24, 80, False), (35, 120, True), (12, 40, True)])
@@ -757,6 +2032,64 @@ def test_terminal_switch_starts_new_session_only_after_audio_closes(studio_root:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX pseudo-terminal required")
+def test_terminal_replay_in_pty_without_timeline(studio_root: Path):
+    import fcntl
+    import termios
+
+    _replay_fixture(studio_root)
+    log = studio_root / "sessions" / "saved.jsonl"
+    original = log.read_bytes()
+    master, slave = os.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+    process = subprocess.Popen(
+        [sys.executable, str(Path(__file__).parents[2] / "MultiRoleStudioCLI.py"), "--root", str(studio_root)],
+        stdin=slave, stdout=slave, stderr=slave,
+        env={**os.environ, "TERM": "xterm-256color", "LC_ALL": "C.UTF-8"}, close_fds=True,
+    )
+    os.close(slave)
+    captured = bytearray()
+
+    def wait_for(text: str, start: int = 0):
+        deadline = time.monotonic() + 20
+        while text.encode() not in captured[start:] and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                try:
+                    captured.extend(os.read(master, 65536))
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    break
+        assert text.encode() in captured[start:], captured.decode(errors="replace")[-4000:]
+
+    try:
+        wait_for("MultiRoleStudioCLI")
+        start = len(captured)
+        os.write(master, b"/replay\n")
+        wait_for("組織で絞り込み", start)
+        start = len(captured)
+        os.write(master, b"\n")
+        wait_for("ワークフローで絞り込み", start)
+        start = len(captured)
+        os.write(master, b"\n")
+        wait_for("再生するセッション", start)
+        start = len(captured)
+        os.write(master, b"\n")
+        wait_for("元の回答", start)
+        start = len(captured)
+        os.write(master, b"\x1b")
+        wait_for("MultiRoleStudioCLI", start)
+        os.write(master, b"\x11")
+        process.wait(timeout=20)
+        assert process.returncode == 0
+        assert log.read_bytes() == original
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=10)
+        os.close(master)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pseudo-terminal required")
 def test_terminal_linux_f3_opens_selector(studio_root: Path):
     import fcntl
     import termios
@@ -842,6 +2175,12 @@ def test_terminal_in_pty_accepts_japanese_and_resizes(studio_root: Path, quit_ke
         os.write(master, b"/help\n")
         wait_for("コマンド一覧")
         assert not list(studio_root.glob("sessions/*.jsonl"))
+        start = len(captured)
+        os.write(master, b"\x1b[15~")
+        wait_for("タイムライン", start)
+        start = len(captured)
+        os.write(master, b"\x14")
+        wait_for("会話", start)
         os.write(master, "こんにちは\n".encode())
         wait_for("mock")
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 40, 0, 0))

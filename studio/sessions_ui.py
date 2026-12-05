@@ -33,7 +33,14 @@ from studio.voice_check import (
     suggest_for_session,
 )
 from studio.voice_regen import missing_audio_files, regenerate_audio
-from studio.voice_timeline import replay_iframe_html
+from studio.voice_timeline import (
+    RegenerationTimeline,
+    regeneration_iframe_html,
+    register_regeneration_timeline,
+    replay_data,
+    replay_iframe_html,
+    unregister_regeneration_timeline,
+)
 from studio.web_ui import apply_session_resume
 
 _ACTION_BTN = dict(variant="primary", size="sm", elem_classes=["studio-action-btn"])
@@ -375,13 +382,18 @@ def build_sessions_tab(root: Path, handles: SessionsHandles, _demo: gr.Blocks) -
         notice = ""
         try:
             if force or missing_audio_files(root, session_id):
-                yield (
-                    gr.update(value="", visible=False),
-                    "音声を作り直しています…（長いセッションでは 1〜2 分かかることがあります）",
-                )
-                notice = regenerate_audio(
-                    root, session_id, urls=parse_voicevox_urls(web_session.voicevox_url), force=force
-                ).message
+                urls = parse_voicevox_urls(web_session.voicevox_url)
+                names = replay_data(root, session_id)["names"]
+                progress = RegenerationTimeline()
+                token = register_regeneration_timeline(progress)
+                try:
+                    yield (
+                        gr.update(value=regeneration_iframe_html(token, urls, names), visible=True),
+                        "音声を作り直しています…（長いセッションでは 1〜2 分かかることがあります）",
+                    )
+                    notice = regenerate_audio(root, session_id, urls=urls, force=force, progress=progress).message
+                finally:
+                    unregister_regeneration_timeline(token)
             html = replay_iframe_html(root, session_id)
         except FileNotFoundError:
             yield (

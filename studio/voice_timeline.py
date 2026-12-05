@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
+import secrets
 import sys
 import threading
 import time
@@ -19,6 +21,54 @@ TIMELINE_FILE = "timeline.jsonl"
 REPLAY_FILE = "replay.html"
 _TEMPLATE = Path(__file__).with_name("voice_replay.html")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+class RegenerationTimeline:
+    """再生成中だけ保持する、ENGINE ごとの実際の合成時刻。"""
+
+    def __init__(self) -> None:
+        self.started = time.monotonic()
+        self._lock = threading.Lock()
+        self._events: list[dict[str, Any]] = []
+        self._active: dict[int, dict[str, Any]] = {}
+        self._next_job = 0
+
+    def begin(self, engine: str, file: str) -> int:
+        with self._lock:
+            job = self._next_job
+            self._next_job += 1
+            event = {"kind": "synth_start", "t": time.monotonic() - self.started,
+                     "engine": engine, "file": file, "job": job}
+            self._active[job] = event
+            self._events.append(event)
+            return job
+
+    def finish(self, job: int, *, failed: bool = False) -> None:
+        with self._lock:
+            start = self._active.pop(job)
+            self._events.append({
+                **start, "kind": "synth", "end": time.monotonic() - self.started, "failed": failed,
+            })
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(event) for event in self._events]
+
+
+_REGEN_TIMELINES: dict[str, RegenerationTimeline] = {}
+_REGEN_LOCK = threading.Lock()
+
+
+def register_regeneration_timeline(timeline: RegenerationTimeline) -> str:
+    token = secrets.token_hex(16)
+    with _REGEN_LOCK:
+        _REGEN_TIMELINES[token] = timeline
+    return token
+
+
+def unregister_regeneration_timeline(token: str) -> None:
+    with _REGEN_LOCK:
+        _REGEN_TIMELINES.pop(token, None)
 
 
 class TimelineRecorder:
@@ -89,11 +139,90 @@ class TimelineRecorder:
 
 
 def _render_page(data: dict[str, Any]) -> str:
+    if not data.get("live") and "playback" not in data:
+        data = {**data, "playback": playback_model(data.get("events") or [])}
     payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     return _TEMPLATE.read_text(encoding="utf-8").replace("__DATA__", payload)
 
 
 _USER_PLAY_GAP = 0.3
+_BACK_RESTART = 2.0
+_JUMP_TOLERANCE = 0.01
+
+
+def _play_number(value: Any, default: float = 0.0) -> float:
+    return float(value) if isinstance(value, (int, float)) and math.isfinite(value) else default
+
+
+def playback_model(events: list[dict[str, Any]], *, include_unrecorded: bool = True) -> dict[str, Any]:
+    """再生区間と発言単位の移動先。Web・ターミナル版で共用する。"""
+    utterances = {
+        e["file"]: e for e in events
+        if e.get("kind") == "utterance" and isinstance(e.get("file"), str)
+    }
+    plays: list[dict[str, Any]] = []
+    browser_plays: list[dict[str, Any]] = []
+    for event in events:
+        kind, filename = event.get("kind"), event.get("file")
+        if not isinstance(filename, str):
+            continue
+        start = _play_number(event.get("t"))
+        if kind == "play_start":
+            duration = _play_number(utterances.get(filename, {}).get("duration"))
+            play = {"start": start, "end": start + duration, "file": filename, "offset": 0.0}
+            plays.append(play)
+            browser_plays.append(play)
+        elif kind == "speaker_play" and not event.get("failed"):
+            end = _play_number(event.get("end"), start)
+            if end > start:
+                plays.append({
+                    "start": start, "end": end, "file": filename,
+                    "offset": max(0.0, _play_number(event.get("offset"))),
+                })
+        elif kind == "play_stop":
+            for play in reversed(browser_plays):
+                if play["file"] == filename and play["start"] <= start and not play.get("_stopped"):
+                    play["end"] = max(play["start"], start)
+                    play["_stopped"] = True
+                    break
+    for play in browser_plays:
+        play.pop("_stopped", None)
+    if include_unrecorded:
+        played: dict[str, float] = {}
+        for play in plays:
+            played[play["file"]] = max(played.get(play["file"], 0.0), play["end"])
+        cursor = 0.0
+        for filename, utterance in sorted(utterances.items(), key=lambda item: _play_number(item[1].get("t"))):
+            if filename in played:
+                cursor = max(cursor, played[filename])
+            else:
+                duration = _play_number(utterance.get("duration"))
+                if duration > 0:
+                    start = max(cursor, _play_number(utterance.get("t")))
+                    plays.append({"start": start, "end": start + duration, "file": filename, "offset": 0.0})
+                    cursor = start + duration + _USER_PLAY_GAP
+    plays.sort(key=lambda play: play["start"])
+    starts: dict[str, float] = {}
+    for play in plays:
+        starts.setdefault(play["file"], play["start"])
+    return {
+        "plays": plays,
+        "utterance_starts": sorted(starts.values()),
+        "back_restart": _BACK_RESTART,
+        "tolerance": _JUMP_TOLERANCE,
+    }
+
+
+def jump_utterance(model: dict[str, Any], position: float, direction: int) -> float:
+    starts = model["utterance_starts"]
+    tolerance = model["tolerance"]
+    if direction > 0:
+        return next((start for start in starts if start > position + tolerance), position)
+    current = next((start for start in reversed(starts) if start <= position + tolerance), None)
+    if current is not None and position - current > model["back_restart"]:
+        return current
+    boundary = current if current is not None else position
+    return next((start for start in reversed(starts) if start < boundary - tolerance), 0.0)
 
 
 def _shift_event_times(events: list[dict[str, Any]], start_t: float, delta: float) -> None:
@@ -232,26 +361,54 @@ def _prior_audio_end(events: list[dict[str, Any]], turn: int) -> float:
     return cursor
 
 
+def match_replay_steps(records: list[dict[str, Any]], events: list[dict[str, Any]]) -> dict[int, int]:
+    """対応が一意な回答を、タイムラインとセッションログの順序で結び付ける。"""
+    steps: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+    turn = 0
+    for index, record in enumerate(records):
+        if record.get("type") == "user_input":
+            turn += 1
+        elif record.get("type") == "step":
+            steps.setdefault(turn, []).append((index, record))
+    done = [(index, event) for index, event in enumerate(events) if event.get("kind") == "step_done"]
+    if done and all(not isinstance(event.get("turn"), int) for _, event in done):
+        groups = [(sum(steps.values(), []), done)]
+    else:
+        groups = [
+            (items, [(i, e) for i, e in done if e.get("turn") == number])
+            for number, items in steps.items()
+        ]
+    matches: dict[int, int] = {}
+    for logged, timed in groups:
+        if len(logged) == len(timed) and all(
+            record.get("talent_id") == event.get("talent_id")
+            for (_, record), (_, event) in zip(logged, timed)
+        ):
+            matches.update({event_index: record_index for (record_index, _), (event_index, _) in zip(logged, timed)})
+    return matches
+
+
 def _include_unvoiced_steps(root: Path, session_id: str, events: list[dict[str, Any]], warnings: list[str]) -> None:
     from studio.session_report import read_jsonl, session_log_path
 
-    steps: dict[int, list[dict[str, Any]]] = {}
+    records = read_jsonl(session_log_path(root, session_id))
+    matches = match_replay_steps(records, events)
+    steps: dict[int, list[int]] = {}
     turn = 0
-    for record in read_jsonl(session_log_path(root, session_id)):
+    for index, record in enumerate(records):
         if record.get("type") == "user_input":
             turn += 1
         elif record.get("type") == "step" and turn:
-            steps.setdefault(turn, []).append(record)
-    for number, records in steps.items():
+            steps.setdefault(turn, []).append(index)
+    for number, record_indices in steps.items():
         done = [(i, e) for i, e in enumerate(events) if e.get("kind") == "step_done" and e.get("turn") == number]
-        if len(done) != len(records) or any(
-            e.get("talent_id") != record.get("talent_id") for (_, e), record in zip(done, records)
-        ):
+        if [matches.get(position) for position, _ in done] != record_indices:
             warning = "一部の回答はタイミング記録と対応できず、発言一覧に表示できません。"
             if warning not in warnings:
                 warnings.append(warning)
             continue
-        for index, ((position, event), record) in enumerate(zip(done, records)):
+        for index, ((position, event), record_index) in enumerate(zip(done, record_indices)):
+            record = records[record_index]
             next_done = done[index + 1][0] if index + 1 < len(done) else len(events)
             candidates = events if len(done) == 1 else events[position + 1:next_done]
             has_text = any(
@@ -460,6 +617,8 @@ def replay_data(root: Path, session_id: str, *, base: str = "") -> dict[str, Any
         "organization": meta.get("organization"),
         "names": names,
         "events": replay_events,
+        "step_matches": match_replay_steps(read_jsonl(session_log_path(root, session_id)), replay_events),
+        "playback": playback_model(replay_events),
         "warnings": warnings,
         "base": base,
     }
@@ -499,6 +658,10 @@ def timeline_poll_url(session_id: str) -> str:
     return f"/studio/audio/{session_id}/timeline.jsonl"
 
 
+def playback_snapshot_url(session_id: str) -> str:
+    return f"/studio/audio/{session_id}/playback.json"
+
+
 def timeline_snapshot_bytes(root: Path, session_id: str) -> bytes | None:
     """配信時点のファイル内容を一括で読む。追記中の Content-Length 不一致を避ける。"""
     if not _SESSION_ID_RE.fullmatch(session_id):
@@ -524,9 +687,6 @@ def mount_timeline_route(app: Any, root: Path) -> None:
 
     path = "/studio/audio/{session_id}/timeline.jsonl"
     routes = getattr(app, "routes", None) or getattr(getattr(app, "router", None), "routes", [])
-    if any(getattr(route, "path", None) == path for route in routes):
-        return
-
     async def timeline(session_id: str) -> Response:
         data = timeline_snapshot_bytes(root, session_id)
         if data is None:
@@ -537,7 +697,52 @@ def mount_timeline_route(app: Any, root: Path) -> None:
             headers={"Cache-Control": "no-store"},
         )
 
-    app.add_api_route(path, timeline, methods=["GET"], include_in_schema=False)
+    if not any(getattr(route, "path", None) == path for route in routes):
+        app.add_api_route(path, timeline, methods=["GET"], include_in_schema=False)
+
+    playback_path = "/studio/audio/{session_id}/playback.json"
+
+    async def playback(session_id: str) -> Response:
+        data = timeline_snapshot_bytes(root, session_id)
+        if data is None:
+            return Response(status_code=404)
+        try:
+            events = [json.loads(line) for line in data.splitlines() if line.strip()]
+            model = playback_model(events)
+        except (ValueError, TypeError, AttributeError) as exc:
+            return Response(f"タイムラインを読み込めません: {exc}", status_code=422)
+        return Response(
+            content=json.dumps({"events": events, "playback": model}, ensure_ascii=False),
+            media_type="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    if not any(getattr(route, "path", None) == playback_path for route in routes):
+        app.add_api_route(playback_path, playback, methods=["GET"], include_in_schema=False)
+
+    regen_path = "/studio/regeneration/{token}/timeline.jsonl"
+
+    async def regeneration(token: str) -> Response:
+        with _REGEN_LOCK:
+            progress = _REGEN_TIMELINES.get(token)
+        if progress is None:
+            return Response(status_code=404)
+        data = "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in progress.snapshot())
+        return Response(
+            content=data, media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-store", "X-Studio-Elapsed": str(time.monotonic() - progress.started)},
+        )
+
+    if not any(getattr(route, "path", None) == regen_path for route in routes):
+        app.add_api_route(regen_path, regeneration, methods=["GET"], include_in_schema=False)
+
+
+def regeneration_iframe_html(token: str, engines: list[str], names: dict[str, str]) -> str:
+    page = _render_page({
+        "live": True, "regeneration": True, "timeline_url": f"/studio/regeneration/{token}/timeline.jsonl",
+        "engines": engines, "names": names,
+    })
+    return _iframe(page, 400)
 
 
 def live_iframe_html(
@@ -555,6 +760,7 @@ def live_iframe_html(
             "session_id": session_id,
             "base": gradio_file_base(audio_dir),
             "timeline_url": timeline_poll_url(session_id),
+            "playback_url": playback_snapshot_url(session_id),
             "engines": list(engines or []),
             "play_lane": True,
             "names": dict(names or {}),

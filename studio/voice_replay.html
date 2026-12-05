@@ -177,46 +177,40 @@ function buildModel(events) {
   for (const url of (DATA.engines || [])) if (url && !engines.includes(url)) engines.push(url);
   const synth = [];
   const finished = new Set();
+  const synthKey = (e) => e.job === undefined ? `${e.engine}@${e.t}` : `job:${e.job}`;
   for (const e of events) {
     if (e.kind !== "synth") continue;
-    finished.add(`${e.engine}@${e.t}`);
+    finished.add(synthKey(e));
     if (!engines.includes(e.engine)) engines.push(e.engine);
     synth.push({ start: e.t, end: e.end, engine: e.engine, label: nameOf(talentOf(e.file)) });
   }
   for (const e of events) {
-    if (e.kind !== "synth_start" || finished.has(`${e.engine}@${e.t}`)) continue;
+    if (e.kind !== "synth_start" || finished.has(synthKey(e))) continue;
     if (!engines.includes(e.engine)) engines.push(e.engine);
     synth.push({ start: e.t, end: Infinity, open: true, engine: e.engine, label: nameOf(talentOf(e.file)) });
   }
 
   const plays = [];
-  for (const e of events) {
-    if (e.kind !== "play_start") continue;
-    const known = utterances[e.file];
-    plays.push({ start: e.t, end: e.t + (known ? known.duration : 0), file: e.file, label: nameOf(talentOf(e.file)), chunks: known ? known.chunks : null });
-  }
-  for (const e of events) {
-    if (e.kind !== "speaker_play" || e.failed || !(e.end > e.t)) continue;
-    plays.push({ start: e.t, end: e.end, file: e.file, offset: e.offset || 0, label: nameOf(talentOf(e.file)) });
-  }
-  for (const e of events) {
-    if (e.kind !== "play_stop") continue;
-    for (let i = plays.length - 1; i >= 0; i--) {
-      if (plays[i].file === e.file) { plays[i].end = e.t; break; }
-    }
-  }
-  // ライブでブラウザの再生が始まらなかった発言（play_start が無い）は、できた順に続けて再生する。ライブ表示中は補わない
   if (!LIVE) {
-    const played = {};
-    for (const p of plays) played[p.file] = p;
-    let cursor = 0;
-    for (const u of Object.values(utterances).sort((a, b) => a.t - b.t)) {
-      const done = played[u.file];
-      if (done) { cursor = Math.max(cursor, done.end); continue; }
-      if (!(u.duration > 0)) continue;
-      const start = Math.max(cursor, u.t);
-      plays.push({ start, end: start + u.duration, file: u.file, label: nameOf(talentOf(u.file)), chunks: u.chunks || null });
-      cursor = start + u.duration + 0.3;
+    for (const p of DATA.playback.plays) {
+      const known = utterances[p.file];
+      plays.push({ ...p, label: nameOf(talentOf(p.file)), chunks: known ? known.chunks : null });
+    }
+  } else {
+    for (const e of events) {
+      if (e.kind !== "play_start") continue;
+      const known = utterances[e.file];
+      plays.push({ start: e.t, end: e.t + (known ? known.duration : 0), file: e.file, label: nameOf(talentOf(e.file)), chunks: known ? known.chunks : null });
+    }
+    for (const e of events) {
+      if (e.kind !== "speaker_play" || e.failed || !(e.end > e.t)) continue;
+      plays.push({ start: e.t, end: e.end, file: e.file, offset: e.offset || 0, label: nameOf(talentOf(e.file)) });
+    }
+    for (const e of events) {
+      if (e.kind !== "play_stop") continue;
+      for (let i = plays.length - 1; i >= 0; i--) {
+        if (plays[i].file === e.file) { plays[i].end = e.t; break; }
+      }
     }
   }
 
@@ -235,11 +229,11 @@ function buildModel(events) {
     for (const b of [...llm, ...synth]) if (b.open) { b.end = horizon; b.open = false; }
   }
 
-  const lanes = [{ label: "LLM 回答", bars: llm, color: "#4f6bed" }];
+  const lanes = DATA.regeneration ? [] : [{ label: "LLM 回答", bars: llm, color: "#4f6bed" }];
   for (const url of engines) {
     lanes.push({ label: hostOf(url), led: true, bars: synth.filter((b) => b.engine === url), color: "#f0a030" });
   }
-  if (plays.length || LIVE || DATA.play_lane) {
+  if (!DATA.regeneration && (plays.length || LIVE || DATA.play_lane)) {
     lanes.push({ label: events.some((e) => e.kind === "speaker_play") ? "スピーカー再生" : "ブラウザ再生", bars: plays, color: "#e5484d" });
   }
 
@@ -542,11 +536,13 @@ function render() {
     if (cx > view.scrollLeft + view.clientWidth - 40) view.scrollLeft = cx - view.clientWidth + 120;
   }
 
-  $("toreplay").style.display = LIVE && model.ready ? "inline-block" : "none";
+  $("toreplay").style.display = LIVE && model.ready && !DATA.regeneration ? "inline-block" : "none";
   const active = (bars) => bars.filter((b) => b.start <= now && now < b.end).map((b) => short(b.label));
-  const generating = active(lanes[0].bars).join("・");
+  const generating = DATA.regeneration ? "" : active(lanes[0].bars).join("・");
   const playingNow = active(model.plays).join("・");
-  const nowHtml =
+  const nowHtml = DATA.regeneration
+    ? `<span class="dot" style="background:#f0a030"></span>音声合成 <b>${esc(lanes.flatMap((lane) => active(lane.bars)).filter(Boolean).join("・") || "-")}</b>`
+    :
     `<span class="dot" style="background:#4f6bed"></span>生成 <b>${esc(generating || "-")}</b><span class="dot" style="background:#e5484d"></span>再生 <b>${esc(playingNow || "-")}</b>`;
   if (nowHtml !== lastNowHtml) {
     $("nowline").innerHTML = nowHtml;
@@ -601,6 +597,7 @@ function frame(ts) {
 }
 
 async function refresh() {
+  if (!LIVE) return;
   for (const url of TIMELINE_URLS) {
     try {
       const res = await fetch(`${url}?_=${Date.now()}`, { cache: "no-store" });
@@ -608,6 +605,13 @@ async function refresh() {
       const lines = (await res.text()).split("\n").filter((x) => x.trim());
       const next = [];
       for (const line of lines) { try { next.push(JSON.parse(line)); } catch (_) { /* 書き込み途中の行 */ } }
+      if (!LIVE) return;
+      if (DATA.regeneration) {
+        const header = res.headers.get("X-Studio-Elapsed");
+        const elapsed = Number(header);
+        if (header !== null && Number.isFinite(elapsed) && elapsed >= 0) anchor = { t: elapsed, at: performance.now() };
+        $("warning").textContent = "";
+      }
       if (next.length !== events.length) {
         events = next;
         model = buildModel(events);
@@ -618,6 +622,7 @@ async function refresh() {
       return;
     } catch (_) { /* 次の URL、または次の周期で再試行 */ }
   }
+  if (DATA.regeneration) $("warning").textContent = "音声生成タイムラインを取得できません。再試行します。";
 }
 
 async function poll() {
@@ -634,7 +639,18 @@ function scrollParentToStart() {
 }
 
 async function toReplay() {
-  await refresh();
+  try {
+    const url = absUrl(DATA.playback_url);
+    if (!url) throw new Error("再生データの URL がありません");
+    const response = await fetch(`${url}?_=${Date.now()}`, { cache: "no-store" });
+    if (!response.ok) throw new Error(`再生データを取得できません (HTTP ${response.status})`);
+    const snapshot = await response.json();
+    events = snapshot.events;
+    DATA.playback = snapshot.playback;
+  } catch (error) {
+    $("warning").textContent = `再生を開始できません: ${error.message}`;
+    return;
+  }
   LIVE = false;
   document.body.classList.remove("live");
   model = buildModel(events);
@@ -664,17 +680,17 @@ $("restart").addEventListener("click", () => {
 });
 
 // 前・次の発言へ。「前」は、今の発言を BACK_RESTART 秒以上聞いていればその頭、そうでなければひとつ前の発言の頭へ戻る
-const BACK_RESTART = 2;
 function jumpUtterance(dir) {
-  const starts = model.plays.map((p) => p.start).sort((a, b) => a - b);
+  const starts = DATA.playback.utterance_starts;
+  const tolerance = DATA.playback.tolerance;
   let target;
   if (dir > 0) {
-    target = starts.find((s) => s > now + 0.01);
+    target = starts.find((s) => s > now + tolerance);
     if (target === undefined) return;
   } else {
-    const cur = starts.filter((s) => s <= now + 0.01).pop();
-    if (cur !== undefined && now - cur > BACK_RESTART) target = cur;
-    else target = (starts.filter((s) => s < (cur === undefined ? now : cur) - 0.01).pop()) ?? 0;
+    const cur = starts.filter((s) => s <= now + tolerance).pop();
+    if (cur !== undefined && now - cur > DATA.playback.back_restart) target = cur;
+    else target = (starts.filter((s) => s < (cur === undefined ? now : cur) - tolerance).pop()) ?? 0;
   }
   resetAudio();
   now = target;
