@@ -20,7 +20,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stream", choices=("on", "off"), help="ストリーミング表示")
     parser.add_argument("--voice", action="store_true", help="VOICEVOX で読み上げる")
     parser.add_argument("--voicevox-url", help="VOICEVOX 接続先（指定時は読み上げ有効）")
-    parser.add_argument("--web-search", action="store_true", help="ウェブ検索を有効にする")
+    web_search = parser.add_mutually_exclusive_group()
+    web_search.add_argument(
+        "--web-search",
+        dest="web_search",
+        action="store_const",
+        const=True,
+        default=None,
+        help="ワークフロー既定を上書きしてウェブ検索を有効にする",
+    )
+    web_search.add_argument(
+        "--no-web-search",
+        dest="web_search",
+        action="store_const",
+        const=False,
+        help="ワークフロー既定を上書きしてウェブ検索を無効にする",
+    )
     parser.add_argument("--no-user-context", action="store_true", help="ユーザーコンテキストを注入しない")
     parser.add_argument("--no-user-context-rag", action="store_true", help="RAG を注入しない")
     parser.add_argument("--reserve-lines", type=int, default=1, help="入力メソッド用に空ける最下部の行数（既定: 1）")

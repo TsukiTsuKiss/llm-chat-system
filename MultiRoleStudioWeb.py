@@ -11,7 +11,7 @@ from pathlib import Path
 import gradio as gr
 
 from studio.gradio_template import use_japanese_html_template
-from studio.loader import load_studio_config
+from studio.loader import load_studio_config, workflow_web_search_default
 from studio.validation import StudioValidationError
 from studio.settings_ui import SettingsHandles, build_settings_tab
 from studio.sessions_ui import SessionsHandles, build_sessions_tab
@@ -434,6 +434,7 @@ def build_ui(
     if cli_workflow and initial_wf != cli_workflow:
         print(f"[WARN] --workflow '{cli_workflow}' は組織 '{default_org}' で使えません。'{initial_wf or '直接送信'}' で起動します。")
     wf_choices, default_wf = workflow_dropdown_for_org(root, default_org or "", initial_wf)
+    default_web_search = workflow_web_search_default(root, default_wf)
     upload_limits = upload_limits_from_config(studio_config)
     led_monitor = engine_monitor(parse_voicevox_urls(voicevox_url))
     led_monitor.start()
@@ -471,7 +472,7 @@ def build_ui(
                             value=default_user_context_rag,
                             interactive=rag_config_available,
                         )
-                        web_search_cb = gr.Checkbox(label="ウェブ検索", value=False)
+                        web_search_cb = gr.Checkbox(label="ウェブ検索", value=default_web_search)
                         voice_cb = gr.Checkbox(label="読み上げ", value=False, elem_id="studio-voice-cb")
                         timing_cb = gr.Checkbox(label="タイミング表示", value=True)
                         merge_cb = gr.Checkbox(
@@ -600,10 +601,14 @@ def build_ui(
             build_benchmark_tab(root, demo)
             build_voice_tab(root, led_monitor.states, demo)
 
-        def on_org_change(org_id: str, workflow_value: str) -> tuple[dict, str, str, str, str]:
+        def on_org_change(
+            org_id: str,
+            workflow_value: str,
+        ) -> tuple[dict, str, str, str, str, dict]:
             choices, value = workflow_dropdown_for_org(root, org_id or "", workflow_value)
             talents = load_org_panel(root, org_id, value, mapping_profile)[0]
-            return gr.update(choices=choices, value=value), talents, value, "", ""
+            web_search = workflow_web_search_default(root, value)
+            return gr.update(choices=choices, value=value), talents, value, "", "", gr.update(value=web_search)
 
         def on_wf_change(
             org_id: str,
@@ -620,6 +625,10 @@ def build_ui(
 
             talents = load_org_panel(root, org_id, workflow_value, mapping_profile)[0]
             return gr.update(), talents, workflow_value, "", ""
+
+        def on_wf_input(org_id: str, workflow_value: str) -> dict:
+            _, resolved = workflow_dropdown_for_org(root, org_id or "", workflow_value)
+            return gr.update(value=workflow_web_search_default(root, resolved))
 
         def on_new_chat(session: WebSession):
             summary = session.reset_chat()
@@ -883,12 +892,17 @@ def build_ui(
         org_dd.input(
             on_org_change,
             inputs=[org_dd, wf_dd],
-            outputs=[wf_dd, talents_md, valid_wf_state, pending_wf_hint_state, wf_note_md],
+            outputs=[wf_dd, talents_md, valid_wf_state, pending_wf_hint_state, wf_note_md, web_search_cb],
         )
         wf_dd.change(
             on_wf_change,
             inputs=[org_dd, wf_dd, valid_wf_state, pending_wf_hint_state],
             outputs=[wf_dd, talents_md, valid_wf_state, pending_wf_hint_state, wf_note_md],
+        )
+        wf_dd.input(
+            on_wf_input,
+            inputs=[org_dd, wf_dd],
+            outputs=[web_search_cb],
         )
         merge_cb.change(
             lambda merge: gr.update(group_consecutive_messages=merge),
@@ -898,7 +912,7 @@ def build_ui(
         demo.load(
             on_org_change,
             inputs=[org_dd, wf_dd],
-            outputs=[wf_dd, talents_md, valid_wf_state, pending_wf_hint_state, wf_note_md],
+            outputs=[wf_dd, talents_md, valid_wf_state, pending_wf_hint_state, wf_note_md, web_search_cb],
         )
 
         new_chat_btn.click(

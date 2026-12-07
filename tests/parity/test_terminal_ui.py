@@ -20,6 +20,7 @@ import pytest
 
 pytest.importorskip("curses")
 
+from MultiRoleStudioCLI import build_parser
 from studio.call_context import CallTranscript, call_input, format_call_messages, returned_input
 from studio.engine import EngineEvent
 from studio.loader import load_session_context
@@ -32,6 +33,7 @@ from studio.terminal_ui import (
     TerminalTimeline,
     cell_width,
     draw,
+    effective_web_search_for_workflow,
     initialize_heading_color,
     initialize_name_colors,
     layout,
@@ -1033,14 +1035,30 @@ def test_call_context_preserves_full_conversation_and_recent_turn():
 def test_session_selector_preserves_current_workflow_and_supports_direct(studio_root: Path):
     workflows = studio_root / "workflows"
     workflows.mkdir()
-    (workflows / "discussion.json").write_text("{}", encoding="utf-8")
+    repo_workflows = Path(__file__).resolve().parents[2] / "workflows"
+    shutil.copy2(repo_workflows / "discussion.json", workflows / "discussion.json")
+    shutil.copy2(repo_workflows / "quiz.json", workflows / "quiz.json")
     ctx = load_session_context("solo", studio_root)
     ctx.workflow_id = "discussion"
     selector = SessionSelector.open(ctx)
     assert selector.choose(ctx) is None
+    assert selector.choices == ["", "discussion"]
     assert selector.choose(ctx) == ("solo", "discussion")
     selector.move(-1)
     assert selector.choose(ctx) == ("solo", None)
+
+
+def test_cli_workflow_search_default_and_explicit_overrides(studio_root: Path):
+    parser = build_parser()
+    ctx = load_session_context("solo", studio_root)
+    ctx.workflow = {"web_search_default": True}
+
+    assert parser.parse_args([]).web_search is None
+    assert parser.parse_args(["--web-search"]).web_search is True
+    assert parser.parse_args(["--no-web-search"]).web_search is False
+    assert effective_web_search_for_workflow(ctx, None) is True
+    assert effective_web_search_for_workflow(ctx, False) is False
+    assert effective_web_search_for_workflow(ctx, True) is True
 
 
 def test_terminal_scroll_does_not_jump_when_generation_or_playback_changes():
@@ -2468,8 +2486,13 @@ def test_terminal_switch_waits_for_human_reply_and_preserves_sessions(studio_roo
     try:
         wait_for("MultiRoleStudioCLI")
         send(b"/select\n", "組織を選択")
+        menu_start = len(captured)
         send(b"\n", "ワークフロー")
-        send(b"\x1bOB\n", "切り替えできません")
+        wait_for("直接送信", menu_start)
+        # reviewer 未割当の discussion は solo では一覧に出ない（選べない）
+        assert "自由討議".encode() not in captured[menu_start:]
+        send(b"\x1b", "[組織")
+        send(b"\x1b", "会話")
         send("最初の質問\n".encode(), "回答を入力して")
         send(b"/help\n", "コマンド一覧")
         send(b"\x1bOQ", "組織を選択")

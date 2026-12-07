@@ -21,7 +21,13 @@ from urllib.parse import urlsplit
 from studio.call_context import CallTranscript, ContextMode, call_input, format_call_messages, returned_input
 from studio.display import format_session_end_lines, format_step_metrics_line
 from studio.engine import EngineEvent, SessionEngine
-from studio.loader import SessionContext, list_organizations, list_workflows, load_session_context
+from studio.loader import (
+    SessionContext,
+    available_workflows_for_org,
+    list_organizations,
+    list_workflows,
+    load_session_context,
+)
 from studio.validation import StudioValidationError
 from studio.voice import VoiceProgress, VoiceReader
 
@@ -593,9 +599,12 @@ class TerminalSession:
                             raise
                     self.events.put(EngineEvent("ui_paused", {}))
                     continue
+                web_search = effective_web_search_for_workflow(
+                    self.ctx, getattr(self.args, "web_search", None)
+                )
                 gen = engine.run_turn(
                     text, stream=self.args.stream, no_user_context=self.args.no_user_context,
-                    no_user_context_rag=self.args.no_user_context_rag, web_search=self.args.web_search,
+                    no_user_context_rag=self.args.no_user_context_rag, web_search=web_search,
                 )
                 reply = None
                 try:
@@ -663,7 +672,7 @@ class SessionSelector:
     @classmethod
     def open(cls, ctx: SessionContext) -> SessionSelector:
         organizations = list_organizations(ctx.root)
-        workflows = [""] + list_workflows(ctx.root)
+        workflows = [""] + available_workflows_for_org(ctx.root, ctx.org_id)
         index = organizations.index(ctx.org_id) if ctx.org_id in organizations else 0
         return cls(organizations, workflows, index)
 
@@ -681,10 +690,17 @@ class SessionSelector:
         if self.stage == "organization":
             self.org_id = self.organizations[self.index]
             self.stage = "workflow"
+            self.workflows = [""] + available_workflows_for_org(ctx.root, self.org_id)
             previous = (ctx.workflow_id or "") if self.org_id == ctx.org_id else ""
             self.index = self.workflows.index(previous) if previous in self.workflows else 0
             return None
         return self.org_id, self.workflows[self.index] or None
+
+
+def effective_web_search_for_workflow(ctx: SessionContext, requested: bool | None) -> bool:
+    if requested is not None:
+        return requested
+    return bool((ctx.workflow or {}).get("web_search_default", False))
 
 
 @dataclass

@@ -655,8 +655,9 @@ class SessionEngine:
             return action
         return (
             f"{action}\n\n"
-            f"（割り込み）ユーザーへ確認・質問するときは、"
-            f"応答の末尾に必ず「{marker}」を付けてください。"
+            f"（割り込み）ユーザーからの回答が必要な質問をするときだけ、"
+            f"質問文を書いたうえで応答の末尾に「{marker}」を付けてください。"
+            f"質問がない応答（プランの提示・情報の報告・注意喚起など）には付けないでください。"
         )
 
     def _inject_marker_action(

@@ -9,7 +9,7 @@ import pytest
 
 from studio.assistants import MockAssistant
 from studio.engine import EngineEvent, SessionEngine, collect_events
-from studio.loader import load_session_context
+from studio.loader import load_session_context, workflow_web_search_default
 from studio.rag_ui import build_rag_ui_state
 from studio.web_ui import (
     ChatEventRenderer,
@@ -77,7 +77,7 @@ def _copy_nokuru_tree(studio_root: Path) -> None:
     )
 
 
-def test_workflow_dropdown_choices_for_org_marks_unbound(studio_root: Path) -> None:
+def test_workflow_dropdown_choices_for_org_hides_unbound(studio_root: Path) -> None:
     _copy_nokuru_tree(studio_root)
     config_path = studio_root / "organizations" / "nokuru" / "config.json"
     config = json.loads(config_path.read_text(encoding="utf-8"))
@@ -85,10 +85,8 @@ def test_workflow_dropdown_choices_for_org_marks_unbound(studio_root: Path) -> N
     config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
 
     choices = workflow_dropdown_choices_for_org(studio_root, "nokuru")
-    labels = {label for label, _ in choices}
     values = {value for _, value in choices}
-    assert "quiz" in values
-    assert any("quiz" in label and "未設定" in label for label in labels)
+    assert "quiz" not in values
     assert "meeting" in values
     assert resolve_workflow_value_for_org(studio_root, "nokuru", "quiz") == "meeting"
     assert workflow_available_for_org(studio_root, "nokuru", "quiz") is False
@@ -110,6 +108,24 @@ def test_workflow_dropdown_nokuru_quiz_available(studio_root: Path) -> None:
     choices = workflow_dropdown_choices_for_org(studio_root, "nokuru")
     quiz_labels = [label for label, value in choices if value == "quiz"]
     assert quiz_labels == ["quiz"]
+
+
+def test_stargazing_plan_defaults_web_search_on(studio_root: Path) -> None:
+    workflows = studio_root / "workflows"
+    workflows.mkdir()
+    repo_workflows = Path(__file__).resolve().parents[2] / "workflows"
+    (workflows / "stargazing_plan.json").write_text(
+        (repo_workflows / "stargazing_plan.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (workflows / "discussion.json").write_text(
+        (repo_workflows / "discussion.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    assert workflow_web_search_default(studio_root, "stargazing_plan") is True
+    assert workflow_web_search_default(studio_root, "discussion") is False
+    assert workflow_web_search_default(studio_root, None) is False
 
 
 def test_renderer_step_done_includes_display_name() -> None:

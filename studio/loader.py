@@ -320,6 +320,16 @@ def load_workflow(workflow_id: str, root: Path, report: ValidationReport) -> dic
     return data
 
 
+def workflow_web_search_default(root: Path, workflow_id: str | None) -> bool:
+    if not workflow_id:
+        return False
+    report = ValidationReport()
+    workflow = load_workflow(workflow_id, root, report)
+    if not report.ok:
+        raise StudioValidationError(report.errors)
+    return bool(workflow and workflow.get("web_search_default", False))
+
+
 def load_session_context(
     org_id: str,
     root: Path | str = ".",
@@ -372,6 +382,62 @@ def load_session_context(
         slot_bindings=slot_bindings,
         mapping_profile=mapping_profile or None,
     )
+
+
+_WORKFLOW_AVAILABILITY_CACHE: dict[
+    tuple[str, str], tuple[tuple, dict[str | None, bool]]
+] = {}
+
+
+def _workflow_availability_results(root: Path, org_id: str) -> dict[str | None, bool]:
+    stamps = []
+    for pattern in (f"organizations/{org_id}/*.json", "workflows/*.json", "talents/*.json", "*.json"):
+        for path in sorted(root.glob(pattern)):
+            stat = path.stat()
+            stamps.append((path.as_posix(), stat.st_mtime_ns, stat.st_size))
+    fingerprint = tuple(stamps)
+
+    key = (str(root), org_id)
+    cached = _WORKFLOW_AVAILABILITY_CACHE.get(key)
+    if cached is None or cached[0] != fingerprint:
+        cached = (fingerprint, {})
+        _WORKFLOW_AVAILABILITY_CACHE[key] = cached
+    return cached[1]
+
+
+def _workflow_is_available(
+    results: dict[str | None, bool],
+    root: Path,
+    org_id: str,
+    workflow_id: str | None,
+) -> bool:
+    workflow = workflow_id or None
+    if workflow not in results:
+        try:
+            load_session_context(org_id, root, workflow_id=workflow)
+            results[workflow] = True
+        except StudioValidationError:
+            results[workflow] = False
+    return results[workflow]
+
+
+def workflow_available_for_org(root: Path, org_id: str, workflow_id: str | None) -> bool:
+    if not org_id:
+        return workflow_id in (None, "")
+    return _workflow_is_available(
+        _workflow_availability_results(root, org_id), root, org_id, workflow_id
+    )
+
+
+def available_workflows_for_org(root: Path, org_id: str) -> list[str]:
+    if not org_id:
+        return []
+    results = _workflow_availability_results(root, org_id)
+    return [
+        workflow_id
+        for workflow_id in list_workflows(root)
+        if _workflow_is_available(results, root, org_id, workflow_id)
+    ]
 
 
 def _expand_attachment_path(path: Path) -> list[Path]:

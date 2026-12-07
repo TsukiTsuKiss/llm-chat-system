@@ -1,7 +1,8 @@
 {
   "kanata": { "assistant": "SakuraAI", "model": "gpt-oss-120b" },
-  "tomoya": { "assistant": "SakuraAI", "model": "gpt-oss-120b" },
-  "tsukine": { "assistant": "SakuraAI", "model": "llm-jp-3.1-8x13b-instruct4" },
-  "akane": { "assistant": "SakuraAI", "model": "gpt-oss-120b" },
-  "nozomi": { "assistant": "SakuraAI", "model": "gpt-oss-120b" }
+  "tomoya": { "assistant": "Gemini", "model": "gemini-3.6-flash", "web_search": true },
+  "tsukine": { "assistant": "SakuraAI", "model": "gpt-oss-120b", "web_search": false },
+  "akane": { "assistant": "SakuraAI", "model": "gpt-oss-120b", "web_search": false },
+  "nozomi": { "assistant": "SakuraAI", "model": "gpt-oss-120b" },
+  "hoshino": { "assistant": "Anthropic", "model": "claude-haiku-5-5", "web_search": true }
 }
