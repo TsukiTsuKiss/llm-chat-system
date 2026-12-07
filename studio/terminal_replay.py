@@ -74,6 +74,8 @@ class ReplayPlan:
     names: dict[str, str]
     voice_names: dict[str, str] = field(default_factory=dict)
     playback: dict[str, Any] = field(default_factory=dict)
+    durations: dict[str, float] = field(default_factory=dict)
+    chunks: dict[str, list[tuple[float, float]]] = field(default_factory=dict)
 
     def jump(self, position: float, direction: int) -> float:
         model = self.playback or playback_model([
@@ -260,8 +262,45 @@ def load_replay(root: Path, session_id: str) -> ReplayPlan:
                     warnings.append(warning)
     total = max(horizon, max((p.end for p in plays), default=0.0))
     title = f"{meta.get('organization') or '?'} / {meta.get('workflow') or DIRECT_WORKFLOW_LABEL}"
+    durations: dict[str, float] = {}
+    chunks: dict[str, list[tuple[float, float]]] = {}
+    for event in events:
+        file = event.get("file")
+        if event.get("kind") != "utterance" or not isinstance(file, str):
+            continue
+        durations[file] = _number(event.get("duration"))
+        raw_parts = event.get("chunks")
+        if isinstance(raw_parts, list):
+            parts = [
+                (_number(part[0]), _number(part[1]))
+                for part in raw_parts if isinstance(part, list) and len(part) == 2
+            ]
+            if len(parts) == len(raw_parts) and all(chars > 0 and seconds > 0 for chars, seconds in parts):
+                chunks[file] = parts
     return ReplayPlan(session_id, title, audio_dir, sorted(texts, key=lambda text: text.time),
-                      spans, plays, engines, warnings, total, timed, names, voice_names, playback)
+                      spans, plays, engines, warnings, total, timed, names, voice_names, playback, durations, chunks)
+
+
+def _replay_progress(plan: ReplayPlan, play: ReplayPlay, position: float) -> float | None:
+    duration = plan.durations.get(play.file, 0.0)
+    if duration <= 0:
+        duration = max((p.offset + p.end - p.start for p in plan.plays if p.file == play.file), default=0.0)
+    if duration <= 0:
+        return None
+    elapsed = max(0.0, min(duration, play.offset + position - play.start))
+    parts = plan.chunks.get(play.file, [])
+    if not parts:
+        return elapsed / duration
+    total_chars = sum(chars for chars, _ in parts)
+    scale = duration / sum(seconds for _, seconds in parts)
+    chars = 0.0
+    for count, seconds in parts:
+        span = seconds * scale
+        if elapsed < span:
+            return (chars + count * elapsed / span) / total_chars
+        chars += count
+        elapsed -= span
+    return 1.0
 
 
 def _clip(path: Path, start: float, duration: float) -> bytes:
@@ -493,7 +532,7 @@ def show_replay(
     screen: curses.window, plan: ReplayPlan, reserved: int,
     heading_color: int = 0, name_colors: tuple[int, ...] = (),
 ) -> bool:
-    from studio.terminal_ui import TimelineViewport, speaking_attribute, timeline_colors, wrap_cells
+    from studio.terminal_ui import TimelineViewport, _progress_line, _scroll_top, speaking_attribute, timeline_colors, wrap_cells
 
     position = 0.0
     playing = plan.timed and plan.total > 0
@@ -524,6 +563,7 @@ def show_replay(
             body_height = max(1, height - 4)
             small = height < 10 or width < 39
             body_overlays: dict[int, list[tuple[int, str, int]]] = {}
+            active_text_ranges: list[tuple[int, int, int | None]] = []
             if small:
                 body = []
             elif timeline:
@@ -537,7 +577,7 @@ def show_replay(
             else:
                 body = []
                 speaker_order: dict[str, int] = {}
-                playing_files = {plan.plays[index].file for index in audio.running}
+                playing_plays = {plan.plays[index].file: plan.plays[index] for index in audio.running}
                 bold = curses.termattrs() & curses.A_BOLD
                 for text in plan.texts:
                     if text.time <= position:
@@ -545,7 +585,11 @@ def show_replay(
                         wrapped = wrap_cells(f"{text.name}: {text.text}", width)
                         start = len(body)
                         body.extend(wrapped)
-                        if text.file and text.file in playing_files:
+                        if text.file and text.file in playing_plays:
+                            progress = (_replay_progress(plan, playing_plays[text.file], position)
+                                        if len(wrapped) > body_height else None)
+                            line = None if progress is None else start + _progress_line(text.name, text.text, width, progress)
+                            active_text_ranges.append((start, len(body), line))
                             attr = speaking_attribute(heading_color)
                             for offset, line in enumerate(wrapped):
                                 body_overlays.setdefault(start + offset, []).append((0, line, attr))
@@ -558,7 +602,9 @@ def show_replay(
             for warning in warnings:
                 body.extend(wrap_cells(f"通知: {warning}", width))
             max_top = max(0, len(body) - body_height)
-            top = max_top if follow else min(top, max_top)
+            active = active_text_ranges[0] if not timeline and active_text_ranges else None
+            active_range = active[:2] if active else None
+            top = _scroll_top(top, body_height, len(body), follow, active_range, active[2] if active else None)
             if small:
                 lines = ["端末を広げてください（推奨 80桁 x 20行）", "Esc: 戻る / Ctrl-Q: 終了"]
             else:

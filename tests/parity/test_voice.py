@@ -95,7 +95,7 @@ def test_voice_progress_reports_chunk_only_when_playback_starts(tmp_path: Path, 
     release = threading.Event()
     monkeypatch.setattr(voice, "_find_player", lambda: ["fake-player"])
     monkeypatch.setattr(voice, "split_for_speech", lambda _text: ["first。", "second。"])
-    monkeypatch.setattr(voice, "synthesize", lambda *_args: _wav(b"\x01\x00"))
+    monkeypatch.setattr(voice, "synthesize", lambda *_args: _wav(b"\x01\x00" * 2400))
 
     def play(_self, _wav):
         playing.set()
@@ -115,6 +115,9 @@ def test_voice_progress_reports_chunk_only_when_playback_starts(tmp_path: Path, 
         release.set()
         reader.close()
     assert [event.text for event in progress if event.kind == "play_start"] == ["first。", "second。"]
+    starts = [event for event in progress if event.kind == "play_start"]
+    assert [(event.char_offset, event.char_total) for event in starts] == [(0, 13), (6, 13)]
+    assert all(event.duration > 0 for event in starts)
     assert len([event for event in progress if event.kind == "play_stop"]) == 2
     assert len([event for event in progress if event.kind == "synth_start"]) == 2
     assert len([event for event in progress if event.kind == "synth_stop"]) == 2

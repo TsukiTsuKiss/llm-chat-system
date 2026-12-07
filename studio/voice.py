@@ -799,6 +799,9 @@ class VoiceProgress:
     engine: str = ""
     file: str = ""
     timestamp: float | None = None
+    char_offset: int = 0
+    char_total: int = 0
+    duration: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -865,7 +868,7 @@ class VoiceReader:
         self._queue: queue.Queue[tuple[Path, str, dict[str, Any]] | _VoiceBarrier | None] = queue.Queue()
         self._pending: queue.Queue[tuple[Path, list[Future[bytes | None]], list[str]] | _VoiceBarrier | None] = queue.Queue()
         self._tasks: queue.Queue[tuple[str, dict[str, Any], Future[bytes | None], str] | None] = queue.Queue()
-        self._playback: queue.Queue[tuple[bytes, str, str, int, float] | _VoiceBarrier | None] = queue.Queue()
+        self._playback: queue.Queue[tuple[bytes, str, str, int, float, int, int] | _VoiceBarrier | None] = queue.Queue()
         self._engine_workers = [
             threading.Thread(target=self._engine_loop, daemon=True) for _ in range(len(urls) + len(self._removed))
         ]
@@ -1019,7 +1022,11 @@ class VoiceReader:
             # 区切りごとの [文字数, 秒数]。再生側が、読んでいる位置を推定するのに使う
             parts: list[list[float]] = []
             offset = 0.0
+            char_offset = 0
+            char_total = sum(len(chunk) for chunk in chunks)
             for index, (future, chunk) in enumerate(zip(futures, chunks), 1):
+                chunk_offset = char_offset
+                char_offset += len(chunk)
                 if self._failed:
                     break
                 wav = future.result()
@@ -1031,7 +1038,7 @@ class VoiceReader:
                 duration = _bytes_duration(wav)
                 parts.append([len(chunk), duration])
                 if self._play and not self._cancelled.is_set():
-                    self._playback.put((wav, path.name, chunk, index, offset))
+                    self._playback.put((wav, path.name, chunk, index, offset, chunk_offset, char_total))
                 offset += duration
             if wavs:
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -1138,9 +1145,12 @@ class VoiceReader:
             if isinstance(job, _VoiceBarrier):
                 job.done.set()
                 continue
-            wav, file, text, index, offset = job
+            wav, file, text, index, offset, char_offset, char_total = job
             if self._play:
-                self._notify_progress("play_start", file, text=text)
+                self._notify_progress(
+                    "play_start", file, text=text, char_offset=char_offset,
+                    char_total=char_total, duration=_bytes_duration(wav),
+                )
                 try:
                     began = self.timeline.now()
                     played = self._play_one(wav)
@@ -1151,13 +1161,17 @@ class VoiceReader:
                 finally:
                     self._notify_progress("play_stop", file)
 
-    def _notify_progress(self, kind: str, file: str, *, text: str = "", engine: str = "") -> None:
+    def _notify_progress(
+        self, kind: str, file: str, *, text: str = "", engine: str = "",
+        char_offset: int = 0, char_total: int = 0, duration: float = 0.0,
+    ) -> None:
         callback = self.on_progress
         if callback is not None:
             talent_id = file.removesuffix(".wav").partition("_")[2]
             callback(VoiceProgress(
                 kind, talent_id, self._names.get(talent_id, talent_id), text, engine,
-                file=file, timestamp=time.monotonic(),
+                file=file, timestamp=time.monotonic(), char_offset=char_offset,
+                char_total=char_total, duration=duration,
             ))
 
     def _play_one(self, wav: bytes) -> bool:

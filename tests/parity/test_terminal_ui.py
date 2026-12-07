@@ -533,7 +533,7 @@ def test_replay_uses_recorded_times_and_utterance_navigation(tmp_path):
         {"kind": "step_done", "t": 2, "turn": 1, "talent_id": "a", "elapsed": 1},
         {"kind": "utterance_text", "t": 2, "turn": 1, "file": "01_a.wav", "talent_id": "a", "text": "元の回答"},
         {"kind": "synth", "t": 2.1, "end": 2.5, "file": "01_a.wav", "engine": "http://192.0.2.1:50021"},
-        {"kind": "utterance", "t": 2.5, "file": "01_a.wav", "duration": 2},
+        {"kind": "utterance", "t": 2.5, "file": "01_a.wav", "duration": 2, "chunks": [[2, 1], [4, 1]]},
         {"kind": "speaker_play", "t": 3, "end": 4, "file": "01_a.wav", "offset": 0},
         {"kind": "speaker_play", "t": 5, "end": 6, "file": "01_a.wav", "offset": 1},
         {"kind": "speaker_play", "t": 7, "end": 8, "file": "02_a.wav", "offset": 0},
@@ -548,6 +548,8 @@ def test_replay_uses_recorded_times_and_utterance_navigation(tmp_path):
     ]
     assert [s.label for s in plan.spans] == ["話者", "a"]
     assert plan.texts[1].file == "01_a.wav"
+    assert plan.durations["01_a.wav"] == 2
+    assert plan.chunks["01_a.wav"] == [(2, 1), (4, 1)]
     assert plan.voice_names["a"] == "a"
     assert plan.jump(3.1, 1) == 7
     assert plan.jump(5.1, -1) == 3
@@ -741,6 +743,86 @@ def test_replay_highlights_only_the_playing_answer(tmp_path, monkeypatch):
     assert "話者: 古い回答" not in active
     stopped = [text for entries in frames[2][1].values() for _, text, attr in entries if attr == 0x100]
     assert "話者: 再生中の回答" not in stopped
+
+
+def test_replay_scrolls_active_answer_into_view_and_respects_manual_scroll(tmp_path, monkeypatch):
+    import curses
+    import types
+    import studio.terminal_replay as replay
+
+    texts = [
+        replay.ReplayText(0, "話者", f"回答 {index}", "active.wav" if index == 9 else "")
+        for index in range(12)
+    ]
+    plan = replay.ReplayPlan(
+        "saved", "solo", tmp_path, texts, [],
+        [replay.ReplayPlay(0, 5, "active.wav")], [], [], 5, True, {"a": "話者"},
+    )
+    keys = iter([None, curses.KEY_HOME, None, curses.KEY_END, "\x1b"])
+    frames = []
+
+    class Screen:
+        def getmaxyx(self): return 12, 80
+        def get_wch(self): return next(keys)
+
+    class Audio:
+        def __init__(self, _plan):
+            self.running, self.warnings = {}, []
+        def sync(self, position, playing):
+            self.running = {0: None} if playing and position < 5 else {}
+        def stop(self): self.running.clear()
+
+    monkeypatch.setattr(replay, "LocalAudio", Audio)
+    monkeypatch.setattr(replay, "time", types.SimpleNamespace(monotonic=lambda: 0.0))
+    monkeypatch.setattr(curses, "termattrs", lambda: 0)
+    monkeypatch.setattr(replay, "_draw_lines", lambda _s, lines, *_args: frames.append(lines))
+    assert not replay.show_replay(Screen(), plan, 0)
+    assert "話者: 回答 9" in frames[0][3:]
+    assert "話者: 回答 9" not in frames[2][3:]
+    assert "話者: 回答 9" in frames[4][3:]
+
+
+def test_replay_follows_progress_within_long_answer(tmp_path, monkeypatch):
+    import curses
+    import types
+    import studio.terminal_replay as replay
+
+    text = "\n".join(f"行 {index:02}" for index in range(40))
+    plan = replay.ReplayPlan(
+        "saved", "solo", tmp_path, [replay.ReplayText(0, "話者", text, "active.wav")], [],
+        [replay.ReplayPlay(0, 10, "active.wav"), replay.ReplayPlay(15, 25, "active.wav", 10)],
+        [], [], 25, True, {}, durations={"active.wav": 20},
+        chunks={"active.wav": [(10, 10), (30, 10)]},
+    )
+    clock = iter([0, 0, 5, 15, 20, 20, 20])
+    keys = iter([None, None, None, curses.KEY_HOME, curses.KEY_END, "\x1b"])
+    frames = []
+
+    class Screen:
+        def getmaxyx(self): return 12, 80
+        def get_wch(self): return next(keys)
+
+    class Audio:
+        def __init__(self, _plan):
+            self.running, self.warnings = {}, []
+        def sync(self, position, playing):
+            self.running = {
+                i: None for i, play in enumerate(plan.plays)
+                if playing and play.start <= position < play.end
+            }
+        def stop(self): self.running.clear()
+
+    monkeypatch.setattr(replay, "LocalAudio", Audio)
+    monkeypatch.setattr(replay, "time", types.SimpleNamespace(monotonic=lambda: next(clock)))
+    monkeypatch.setattr(curses, "termattrs", lambda: 0)
+    monkeypatch.setattr(replay, "_draw_lines", lambda _s, lines, *_args: frames.append(lines))
+    assert not replay.show_replay(Screen(), plan, 0)
+    assert "話者: 行 00" in frames[0]
+    assert "行 05" in frames[1]
+    assert "行 10" in frames[2]
+    assert "行 25" in frames[3]
+    assert "話者: 行 00" in frames[4]
+    assert "行 25" in frames[5]
 
 
 def test_replay_switches_between_continuous_and_realtime(tmp_path, monkeypatch):
@@ -977,6 +1059,47 @@ def test_terminal_scroll_does_not_jump_when_generation_or_playback_changes():
     assert "生成された文" in model.visible(79, 10)[-1]
     model.apply(EngineEvent("step_done", {"talent_id": "b", "text": "生成された文"}))
     assert sum(m.text == "生成された文" for m in model.messages) == 1
+
+
+def test_terminal_follow_keeps_playing_answer_visible_and_manual_scroll_pauses_it():
+    model = TerminalModel()
+    messages = [model.add("話者", f"回答 {index}") for index in range(20)]
+    model.voice_messages["active.wav"] = messages[16]
+    model.apply(VoiceProgress("play_start", "話者", "読み上げ中", file="active.wav"))
+
+    visible = model.visible(79, 8)
+    assert "回答 16" in "\n".join(visible)
+    assert model.top > 0
+
+    model.follow, model.top = False, 0
+    visible = model.visible(79, 8)
+    assert "回答 16" not in "\n".join(visible)
+    assert model.top == 0
+
+    model.follow = True
+    assert "回答 16" in "\n".join(model.visible(79, 8))
+
+
+def test_live_follows_progress_within_long_answer(monkeypatch):
+    import studio.terminal_ui as terminal_ui
+
+    model = TerminalModel()
+    text = "\n".join(f"行 {index:02}" for index in range(40))
+    message = model.add("話者", text)
+    model.voice_messages["active.wav"] = message
+    model.apply(VoiceProgress(
+        "play_start", "a", "話者", "文" * 100, file="active.wav", timestamp=100,
+        char_offset=0, char_total=100, duration=20,
+    ))
+    monkeypatch.setattr(terminal_ui.time, "monotonic", lambda: 100)
+    assert "話者: 行 00" in model.visible(79, 8)
+    monkeypatch.setattr(terminal_ui.time, "monotonic", lambda: 110)
+    assert "行 20" in model.visible(79, 8)
+    model.follow, model.top = False, 0
+    monkeypatch.setattr(terminal_ui.time, "monotonic", lambda: 118)
+    assert "話者: 行 00" in model.visible(79, 8)
+    model.follow = True
+    assert "行 36" in model.visible(79, 8)
 
 
 def test_terminal_control_keys_page_through_history(studio_root: Path, monkeypatch):

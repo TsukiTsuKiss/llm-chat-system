@@ -89,6 +89,29 @@ def wrap_cells(text: str, width: int) -> list[str]:
     return lines
 
 
+def _scroll_top(
+    top: int, height: int, line_count: int, follow: bool, active_range: tuple[int, int] | None,
+    active_line: int | None = None,
+) -> int:
+    last_top = max(0, line_count - height)
+    if not follow:
+        return min(top, last_top)
+    if active_range is None:
+        return last_top
+    active_start, active_end = active_range
+    if active_end - active_start > height and active_line is not None:
+        return max(0, min(last_top, active_line - height // 2))
+    if active_start < top or active_end > top + height:
+        offset = max(0, (height - (active_end - active_start)) // 2)
+        return max(0, min(last_top, active_start - offset))
+    return top
+
+
+def _progress_line(name: str, text: str, width: int, progress: float) -> int:
+    count = int(len(text) * max(0.0, min(1.0, progress)))
+    return len(wrap_cells(f"{name}: {text[:count]}", width)) - 1
+
+
 @dataclass
 class Message:
     name: str
@@ -333,6 +356,7 @@ class TerminalModel:
         self.playing = ""
         self.spoken = ""
         self.playing_file = ""
+        self.play_progress: VoiceProgress | None = None
         self.voice_files: dict[str, deque[str]] = {}
         self.voice_messages: dict[str, Message] = {}
         self.busy = False
@@ -381,9 +405,11 @@ class TerminalModel:
             elif event.kind == "play_start":
                 self.playing, self.spoken = event.name, event.text
                 self.playing_file = event.file
+                self.play_progress = event
             elif event.kind == "play_stop":
                 self.playing, self.spoken = "", ""
                 self.playing_file = ""
+                self.play_progress = None
             return
         p = event.payload
         kind = event.type
@@ -447,9 +473,23 @@ class TerminalModel:
         return [line for message in self.messages for line in message.lines(width)]
 
     def visible(self, width: int, height: int) -> list[str]:
-        lines = self.conversation(width)
-        last_top = max(0, len(lines) - height)
-        self.top = last_top if self.follow else min(self.top, last_top)
+        lines: list[str] = []
+        active_range: tuple[int, int] | None = None
+        active_line: int | None = None
+        playing_message = self.voice_messages.get(self.playing_file)
+        for message in self.messages:
+            message_lines = message.lines(width)
+            start = len(lines)
+            lines.extend(message_lines)
+            if message is playing_message:
+                active_range = (start, len(lines))
+                progress = self.play_progress
+                if (len(message_lines) > height and progress and progress.char_total > 0
+                        and progress.duration > 0 and progress.timestamp is not None):
+                    elapsed = max(0.0, min(1.0, (time.monotonic() - progress.timestamp) / progress.duration))
+                    fraction = (progress.char_offset + len(progress.text) * elapsed) / progress.char_total
+                    active_line = start + _progress_line(message.name, message.text, width, fraction)
+        self.top = _scroll_top(self.top, height, len(lines), self.follow, active_range, active_line)
         return lines[self.top:self.top + height]
 
     def scroll(self, delta: int, width: int, height: int) -> None:
@@ -1098,6 +1138,8 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                 current_size = layout(*screen.getmaxyx(), voice, args.reserve_lines)
                 now = time.monotonic()
                 if model.show_timeline and now - last_timeline_draw >= 1:
+                    dirty = True
+                if not model.show_timeline and model.follow and model.play_progress and now - last_timeline_draw >= 0.25:
                     dirty = True
                 if dirty or current_size != previous_size:
                     if selector:
