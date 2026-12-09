@@ -40,6 +40,7 @@ from studio.web_ui import (
     initial_workflow_for_org,
     last_rag_injection_preview,
     list_organizations,
+    list_workflows,
     load_org_panel,
     reading_ui_toggle_update,
     silent_wav,
@@ -460,6 +461,8 @@ def build_ui(
                             label="ワークフロー",
                             choices=wf_choices,
                             value=default_wf,
+                            # 選択肢の更新と前の値を含むイベントが前後しても、アプリ側で検証する。
+                            allow_custom_value=True,
                         )
                         wf_note_md = gr.Markdown("")
                         stream_cb = gr.Checkbox(label="ストリーミング", value=default_stream)
@@ -616,11 +619,21 @@ def build_ui(
             last_valid_wf: str,
             pending_hint: str,
         ) -> tuple[dict, dict | str, str, str, str]:
-            if workflow_value and not workflow_available_for_org(root, org_id or "", workflow_value):
+            if workflow_value and (
+                workflow_value not in list_workflows(root)
+                or not workflow_available_for_org(root, org_id or "", workflow_value)
+            ):
                 revert = last_valid_wf
-                if not workflow_available_for_org(root, org_id or "", revert or None):
+                if revert and (
+                    revert not in list_workflows(root)
+                    or not workflow_available_for_org(root, org_id or "", revert)
+                ):
                     _, revert = workflow_dropdown_for_org(root, org_id or "", "")
-                note = workflow_unavailable_note(root, org_id or "", workflow_value)
+                note = (
+                    workflow_unavailable_note(root, org_id or "", workflow_value)
+                    if workflow_value in list_workflows(root)
+                    else f"**⚠️ ワークフロー `{workflow_value}` は存在しません。**"
+                )
                 return gr.update(value=revert), gr.update(), revert, note, note
 
             talents = load_org_panel(root, org_id, workflow_value, mapping_profile)[0]
@@ -664,6 +677,18 @@ def build_ui(
             merge: bool,
         ):
             try:
+                choices, _ = workflow_dropdown_for_org(root, org_id or "", "")
+                if (workflow_value or "") not in {value for _, value in choices}:
+                    yield (
+                        session.renderer.copy_messages(),
+                        session,
+                        "選択中のワークフローはこの組織では使えません。選び直してください。",
+                        gr.update(),
+                        _msg_input_update(),
+                        _upload_input_update(),
+                        gr.update(),
+                    )
+                    return
                 session.ui_settings = {
                     "stream": stream,
                     "user_context": user_context,

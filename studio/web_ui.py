@@ -108,7 +108,7 @@ def resolve_workflow_value_for_org(
 ) -> str:
     normalized = current_value or ""
     if normalized:
-        if workflow_available_for_org(root, org_id, normalized):
+        if normalized in list_workflows(root) and workflow_available_for_org(root, org_id, normalized):
             return normalized
     elif workflow_available_for_org(root, org_id, None):
         return DIRECT_WORKFLOW_VALUE

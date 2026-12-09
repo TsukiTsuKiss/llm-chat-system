@@ -102,6 +102,55 @@ def test_initial_workflow_prefers_request_then_org_default(studio_root: Path) ->
     assert initial_workflow_for_org(studio_root, "solo") == ""
 
 
+def test_org_change_handles_workflow_from_previous_choices(studio_root: Path, monkeypatch) -> None:
+    import asyncio
+
+    from gradio.state_holder import SessionState
+    import MultiRoleStudioWeb as web
+
+    _copy_nokuru_tree(studio_root)
+
+    class Monitor:
+        def start(self):
+            pass
+
+        def states(self):
+            return []
+
+    monkeypatch.setattr(web, "engine_monitor", lambda _urls: Monitor())
+    demo = web.build_ui(studio_root, cli_org="solo")
+    try:
+        callback = next(fn for fn in demo.fns.values() if fn.name == "on_org_change" and len(fn.inputs) == 2)
+        state = SessionState(demo)
+        result = asyncio.run(demo.process_api(callback, ["solo", "meeting"], state=state))
+        update = result["data"][0]
+        assert update["value"] == ""
+        assert "meeting" not in [value for _, value in update["choices"]]
+
+        change = next(fn for fn in demo.fns.values() if fn.name == "on_wf_change")
+        result = asyncio.run(demo.process_api(change, ["solo", "meeting", None, None], state=state))
+        assert result["data"][0]["value"] == ""
+        assert "ワークフロー未設定" in result["data"][4]
+
+        result = asyncio.run(demo.process_api(change, ["solo", "../missing", None, None], state=state))
+        assert result["data"][0]["value"] == ""
+        assert "存在しません" in result["data"][4]
+
+        result = asyncio.run(demo.process_api(callback, ["nokuru", "meeting"], state=state))
+        assert result["data"][0]["value"] == "meeting"
+
+        submit = next(fn for fn in demo.fns.values() if fn.name == "on_submit")
+        session = WebSession(root=studio_root)
+        result = next(submit.fn(
+            session, "message", "solo", "meeting", False, 0.7,
+            False, False, None, False, False, False, False,
+        ))
+        assert "選び直してください" in result[2]
+        assert session.engine is None
+    finally:
+        demo.close()
+
+
 def test_workflow_dropdown_nokuru_quiz_available(studio_root: Path) -> None:
     _copy_nokuru_tree(studio_root)
     assert workflow_available_for_org(studio_root, "nokuru", "quiz") is True
