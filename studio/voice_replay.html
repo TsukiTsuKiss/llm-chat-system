@@ -134,6 +134,29 @@ const ROW_H = 22, BAR_H = 18, LANE_PAD = 8, AXIS_H = 26, LABEL_W = 150;
 // これより長い待ちを、GAP_SHOWN 秒分の幅に縮めて表示する
 const GAP_MIN = 10, GAP_SHOWN = 3;
 
+// 音声の切替は行わず、記録された区切り長から表示用の境界を推定する
+function playbackBars(play) {
+  const parts = play.chunks;
+  if (!parts || parts.length < 2) return [play];
+  const total = parts.reduce((sum, part) => sum + part[1], 0);
+  if (!(total > 0) || parts.some((part) => !(part[1] > 0))) return [play];
+  const offset = play.offset || 0;
+  const length = play.end - play.start;
+  const scale = offset === 0 && length >= total - 0.05 ? length / total : 1;
+  let time = 0;
+  const boundaries = [];
+  for (const part of parts.slice(0, -1)) {
+    time += part[1];
+    const boundary = play.start + (time - offset) * scale;
+    if (boundary > play.start + 1e-6 && boundary < play.end - 1e-6) boundaries.push(boundary);
+  }
+  if (!boundaries.length) return [play];
+  const points = [play.start, ...boundaries, play.end];
+  return points.slice(0, -1).map((start, i) => ({
+    ...play, start, end: points[i + 1], divided: i < points.length - 2,
+  }));
+}
+
 // イベント列から、レーン・棒・全体の長さを組み立てる（ライブでは更新のたびに作り直す）
 function buildModel(events) {
   const names = Object.assign({}, DATA.names || {});
@@ -167,6 +190,7 @@ function buildModel(events) {
   }
 
   const utterances = {};
+  for (const e of events) if (e.kind === "utterance_partial") utterances[e.file] = { ...e, partial: true };
   for (const e of events) if (e.kind === "utterance") utterances[e.file] = e;
   const scripts = events
     .filter((e) => e.kind === "utterance_text")
@@ -194,23 +218,28 @@ function buildModel(events) {
   if (!LIVE) {
     for (const p of DATA.playback.plays) {
       const known = utterances[p.file];
-      plays.push({ ...p, label: nameOf(talentOf(p.file)), chunks: known ? known.chunks : null });
+      plays.push({ ...p, label: nameOf(talentOf(p.file)), chunks: known ? known.chunks : null, utteranceDuration: known ? known.duration : 0 });
     }
   } else {
     for (const e of events) {
-      if (e.kind !== "play_start") continue;
-      const known = utterances[e.file];
-      plays.push({ start: e.t, end: e.t + (known ? known.duration : 0), file: e.file, label: nameOf(talentOf(e.file)), chunks: known ? known.chunks : null });
+      if (e.kind === "play_start") {
+        const known = utterances[e.file];
+        const duration = e.duration ?? (known ? known.duration : 0);
+        plays.push({ start: e.t, end: e.t + duration, duration, segment: e.duration !== undefined, file: e.file, offset: e.offset || 0, label: nameOf(talentOf(e.file)), chunks: known ? known.chunks : null, utteranceDuration: known ? known.duration : 0 });
+      } else if (e.kind === "play_stop") {
+        for (let i = plays.length - 1; i >= 0; i--) {
+          if (plays[i].file === e.file && !plays[i].stopped) {
+            const end = Math.max(plays[i].start, e.t);
+            plays[i].end = plays[i].segment ? Math.min(plays[i].end, end) : end;
+            plays[i].stopped = true;
+            break;
+          }
+        }
+      }
     }
     for (const e of events) {
       if (e.kind !== "speaker_play" || e.failed || !(e.end > e.t)) continue;
       plays.push({ start: e.t, end: e.end, file: e.file, offset: e.offset || 0, label: nameOf(talentOf(e.file)) });
-    }
-    for (const e of events) {
-      if (e.kind !== "play_stop") continue;
-      for (let i = plays.length - 1; i >= 0; i--) {
-        if (plays[i].file === e.file) { plays[i].end = e.t; break; }
-      }
     }
   }
 
@@ -220,8 +249,11 @@ function buildModel(events) {
     if (e.kind === "turn_end") lastTurnEnd = i;
     else if (e.kind === "step_start") lastWork = i;
   });
-  const stopped = new Set(events.filter((e) => e.kind === "play_stop").map((e) => e.file));
-  const playedAll = Object.keys(utterances).every((f) => stopped.has(f));
+  const playedAll = Object.entries(utterances).every(([file, utterance]) => {
+    const filePlays = plays.filter((p) => p.file === file);
+    const last = filePlays[filePlays.length - 1];
+    return !utterance.partial && last && last.stopped && (last.offset || 0) + last.duration >= utterance.duration - 0.05;
+  }) && !events.some((e) => e.kind === "play_start" && !utterances[e.file]);
   const anyOpen = [...llm, ...synth].some((b) => b.open);
   const ready = ended || (lastTurnEnd > lastWork && !anyOpen && playedAll);
 
@@ -234,7 +266,7 @@ function buildModel(events) {
     lanes.push({ label: hostOf(url), led: true, bars: synth.filter((b) => b.engine === url), color: "#f0a030" });
   }
   if (!DATA.regeneration && (plays.length || LIVE || DATA.play_lane)) {
-    lanes.push({ label: events.some((e) => e.kind === "speaker_play") ? "スピーカー再生" : "ブラウザ再生", bars: plays, color: "#e5484d" });
+    lanes.push({ label: events.some((e) => e.kind === "speaker_play") ? "スピーカー再生" : "ブラウザ再生", bars: plays.flatMap(playbackBars), color: "#e5484d" });
   }
 
   for (const lane of lanes) {
@@ -363,17 +395,20 @@ let instantParentScrollPending = false, restartParentScrollPending = false;
 // 再生中の発言を何割まで読んだか（0〜1）。区切りごとの [文字数, 秒数] があれば、その単位で文字位置を求める
 function readingProgress(play) {
   if (!play) return 0;
-  const offset = Math.max(0, now - play.start);
+  const elapsed = Math.max(0, now - play.start);
+  const offset = play.offset || 0;
   const length = play.end - play.start;
   if (!(length > 0)) return 0;
   const parts = play.chunks;
-  if (!parts || parts.length < 2) return Math.min(1, offset / length);
-  const scale = length / (parts.reduce((a, p) => a + p[1], 0) || length);
+  const totalDuration = play.utteranceDuration || length;
+  if (!parts || parts.length < 2) return Math.min(1, (offset + elapsed) / totalDuration);
+  const partsDuration = parts.reduce((a, p) => a + p[1], 0);
+  const scale = offset === 0 && length >= partsDuration - 0.05 ? length / (partsDuration || length) : 1;
   const allChars = parts.reduce((a, p) => a + p[0], 0) || 1;
   let chars = 0, time = 0;
   for (const [n, d] of parts) {
     const span = d * scale;
-    if (offset < time + span) return Math.min(1, (chars + n * ((offset - time) / (span || 1))) / allChars);
+    if (offset + elapsed < time + span) return Math.min(1, (chars + n * ((offset + elapsed - time) / (span || 1))) / allChars);
     chars += n;
     time += span;
   }
@@ -486,14 +521,15 @@ function render() {
       if (b.start > now) continue;
       const x0 = X(b.start);
       const x1 = X(Math.min(b.end, now));
+      const width = Math.max(x1 - x0 - (b.divided && b.end <= now ? 1 : 0), 2);
       const by = lane.y + LANE_PAD / 2 + b.row * ROW_H;
       c.fillStyle = lane.color;
       c.globalAlpha = b.end <= now ? 0.55 : 1;
-      c.fillRect(x0, by, Math.max(x1 - x0, 2), BAR_H);
+      c.fillRect(x0, by, width, BAR_H);
       c.globalAlpha = 1;
       if (b.label) {
         c.save();
-        c.beginPath(); c.rect(x0, by, Math.max(x1 - x0, 2), BAR_H); c.clip();
+        c.beginPath(); c.rect(x0, by, width, BAR_H); c.clip();
         c.fillStyle = "#fff";
         c.textBaseline = "middle";
         c.fillText(b.label, x0 + 4, by + BAR_H / 2);

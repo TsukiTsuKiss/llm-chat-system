@@ -670,6 +670,15 @@ def engine_monitor(urls: Sequence[str]) -> EngineMonitor:
         return _monitors[key]
 
 
+@dataclass(frozen=True)
+class AudioSegment:
+    path: Path
+    wav: bytes
+    offset: float
+    start_fraction: float
+    end_fraction: float
+
+
 class AudioRelay:
     """ブラウザ再生用の順番待ち。再生中は次の音声を渡さない。
 
@@ -683,17 +692,18 @@ class AudioRelay:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._items: deque[tuple[Path, Any]] = deque()
+        self._items: deque[tuple[Path | AudioSegment, Any]] = deque()
         self._deadline: float | None = None
         self._handed_tag: Any = None
         self._started = False
         self._started_at = 0.0
         self._duration = 0.0
         self._handed_file = ""
+        self._offset: float | None = None
         # 設定すると、受け渡し・再生開始・再生終了の時刻を記録する
         self.timeline: TimelineRecorder | None = None
 
-    def push(self, path: Path, tag: Any = None) -> None:
+    def push(self, path: Path | AudioSegment, tag: Any = None) -> None:
         with self._lock:
             self._items.append((path, tag))
 
@@ -707,7 +717,8 @@ class AudioRelay:
             self._started_at = now
             self._deadline = now + self._duration + self.GRACE_SECONDS
             if self.timeline is not None:
-                self.timeline.add("play_start", file=self._handed_file)
+                extra = {"offset": self._offset, "duration": self._duration} if self._offset is not None else {}
+                self.timeline.add("play_start", file=self._handed_file, **extra)
 
     def finished(self) -> None:
         with self._lock:
@@ -737,7 +748,7 @@ class AudioRelay:
                 return self._handed_tag
             return None
 
-    def next_if_idle(self) -> Path | None:
+    def next_if_idle(self) -> Path | AudioSegment | None:
         with self._lock:
             now = time.monotonic()
             if self._deadline is not None and now < self._deadline:
@@ -745,8 +756,15 @@ class AudioRelay:
             if not self._items:
                 return None
             path, self._handed_tag = self._items.popleft()
-            self._handed_file = path.name
-            self._duration = wav_duration(path)
+            if isinstance(path, AudioSegment):
+                self._handed_file = path.path.name
+                self._duration = _bytes_duration(path.wav)
+                self._offset = path.offset
+                self._handed_tag = (self._handed_tag, path.start_fraction, path.end_fraction)
+            else:
+                self._handed_file = path.name
+                self._duration = wav_duration(path)
+                self._offset = None
             self._started = False
             self._deadline = now + self._duration + self.LOAD_GRACE_SECONDS
             return path
@@ -777,11 +795,12 @@ def _bytes_duration(data: bytes) -> float:
         return 0.0
 
 
-def load_wav_array(path: Path):
+def load_wav_array(path: Path | AudioSegment):
     """gr.Audio(type="numpy") へ渡す (sample_rate, ndarray)。ファイル配信の許可パスを避ける。"""
     import numpy as np
 
-    with wave.open(str(path)) as reader:
+    source = io.BytesIO(path.wav) if isinstance(path, AudioSegment) else str(path)
+    with wave.open(source) as reader:
         frames = reader.readframes(reader.getnframes())
         dtype = {1: np.uint8, 2: np.int16, 4: np.int32}[reader.getsampwidth()]
         data = np.frombuffer(frames, dtype=dtype)
@@ -831,6 +850,7 @@ class VoiceReader:
         standby: Sequence[str] = (),
         roles: dict[str, dict[str, Any]] | None = None,
         on_progress: Callable[[VoiceProgress], None] | None = None,
+        on_segment: Callable[[AudioSegment], None] | None = None,
     ) -> None:
         self._root = root
         self._engine_names = engine_names_by_url(root)
@@ -849,6 +869,7 @@ class VoiceReader:
         if play and not self._play:
             print("[voice] 再生コマンド (pw-play/paplay/aplay/ffplay) が見つからないため wav を保存のみします", file=sys.stderr)
         self._on_utterance = on_utterance
+        self._on_segment = on_segment
         self.on_progress = on_progress
         self.on_queued: Callable[[str, str], None] | None = None
         self._names: dict[str, str] = {}
@@ -1024,6 +1045,7 @@ class VoiceReader:
             offset = 0.0
             char_offset = 0
             char_total = sum(len(chunk) for chunk in chunks)
+            first_segment: tuple[float, int] | None = None
             for index, (future, chunk) in enumerate(zip(futures, chunks), 1):
                 chunk_offset = char_offset
                 char_offset += len(chunk)
@@ -1037,6 +1059,14 @@ class VoiceReader:
                 wavs.append(wav)
                 duration = _bytes_duration(wav)
                 parts.append([len(chunk), duration])
+                if self._on_segment and first_segment is None and len(chunks) > 1:
+                    first_segment = (duration, char_offset)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(wav)
+                    self.timeline.add("utterance_partial", file=path.name, duration=duration)
+                    self._on_segment(AudioSegment(
+                        path, wav, 0.0, chunk_offset / char_total, char_offset / char_total,
+                    ))
                 if self._play and not self._cancelled.is_set():
                     self._playback.put((wav, path.name, chunk, index, offset, chunk_offset, char_total))
                 offset += duration
@@ -1045,6 +1075,14 @@ class VoiceReader:
                 path.write_bytes(join_wavs(wavs))
                 extra = {"chunks": parts} if len(parts) > 1 else {}
                 self.timeline.add("utterance", file=path.name, duration=_safe_duration(path), **extra)
+                if self._on_segment and not self._failed:
+                    if first_segment is not None and len(wavs) > 1:
+                        first_duration, first_chars = first_segment
+                        self._on_segment(AudioSegment(
+                            path, join_wavs(wavs[1:]), first_duration, first_chars / char_total, 1.0,
+                        ))
+                    elif first_segment is None:
+                        self._on_segment(AudioSegment(path, join_wavs(wavs), 0.0, 0.0, 1.0))
                 if self._on_utterance:
                     self._on_utterance(path)
         for _ in self._engine_workers:

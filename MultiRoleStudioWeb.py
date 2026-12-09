@@ -184,7 +184,7 @@ CHATBOT_DEFAULT_HEIGHT = "clamp(200px, calc(100dvh - 17rem), 560px)"
 DEFAULT_MSG_PLACEHOLDER = "メッセージを入力（Enter: 送信 / Shift+Enter: 改行）"
 
 # Gradio の自動スクロールは使わず（autoscroll=False）、再生中の箱へのスクロールと末尾追従をここで行う。
-# playing は「連番:発言番号」。利用者がホイール・タッチ・クリックしてから 8 秒は動かさない。
+# playing は「連番:発言番号[:開始割合:終了割合]」。利用者操作後 8 秒は動かさない。
 SCROLL_TO_PLAYING_JS = """
 (playing, instant = false, reset = false) => {
   const w = window;
@@ -193,8 +193,10 @@ SCROLL_TO_PLAYING_JS = """
   w.__studioApplyPlaying = () => {
     const root = document.querySelector('#studio-chatbot');
     if (!root) return -1;
-    const m = /^\\d+:(\\d*)$/.exec(w.__studioPlayingVal || '');
+    const m = /^\\d+:(\\d*)(?::([\\d.]+):([\\d.]+))?$/.exec(w.__studioPlayingVal || '');
     const idx = m && m[1] !== '' ? Number(m[1]) : -1;
+    w.__studioPlayingStart = m && m[2] !== undefined ? Number(m[2]) : 0;
+    w.__studioPlayingEnd = m && m[3] !== undefined ? Number(m[3]) : 1;
     [...root.querySelectorAll('.message-row')].forEach((r, i) => r.classList.toggle('studio-playing', i === idx));
     return idx;
   };
@@ -343,7 +345,9 @@ window.setInterval(() => {
   const a = window.__studioAudio;
   const idx = window.__studioPlayingIdx;
   if (!a || !(idx >= 0) || a.paused || a.ended || !(a.duration > 0)) return;
-  window.__studioFollowReading(idx, a.currentTime / a.duration);
+  const start = window.__studioPlayingStart ?? 0;
+  const end = window.__studioPlayingEnd ?? 1;
+  window.__studioFollowReading(idx, start + (end - start) * a.currentTime / a.duration);
 }, 500);
 window.addEventListener('message', (e) => {
   if (e.origin !== window.location.origin || !e.data) return;

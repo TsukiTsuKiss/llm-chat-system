@@ -74,6 +74,29 @@ def test_real_demo_requires_configured_model_mapping(demo_repo):
         make_demo.build_demo_root("broadcast_studio", "broadcast_news_digest")
 
 
+def test_voice_track_uses_segment_offsets_without_repeating_audio(tmp_path):
+    import wave
+    import numpy as np
+
+    audio = tmp_path / "sessions" / "audio" / "demo"
+    audio.mkdir(parents=True)
+    with wave.open(str(audio / "01_a.wav"), "wb") as writer:
+        writer.setparams((1, 2, 100, 0, "NONE", "not compressed"))
+        writer.writeframes(np.array([1000] * 100 + [2000] * 100, dtype=np.int16).tobytes())
+    events = [
+        {"kind": "play_start", "t": 0, "file": "01_a.wav", "offset": 0, "duration": 1},
+        {"kind": "play_start", "t": 2, "file": "01_a.wav", "offset": 1, "duration": 1},
+    ]
+    (audio / "timeline.jsonl").write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+    output = tmp_path / "track.wav"
+    assert make_demo.build_voice_track(tmp_path, 0, output)
+    with wave.open(str(output), "rb") as reader:
+        samples = np.frombuffer(reader.readframes(reader.getnframes()), dtype=np.int16)
+    assert samples[50] == pytest.approx(1000, abs=1)
+    assert samples[150] == 0
+    assert samples[250] == pytest.approx(2000, abs=1)
+
+
 def test_benchmark_completion_ignores_hidden_tab():
     from playwright.sync_api import sync_playwright
 

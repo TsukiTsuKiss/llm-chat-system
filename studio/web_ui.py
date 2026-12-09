@@ -32,6 +32,7 @@ from studio.validation import StudioValidationError
 from studio.voice import (
     DEFAULT_BASE_URL,
     AudioRelay,
+    AudioSegment,
     VoiceReader,
     engine_available,
     engine_monitor,
@@ -457,7 +458,7 @@ class WebSession:
     voice_enabled: bool = False
     # None: UI チェックボックス準拠 / True: 読み上げ許可 / False: 読み上げ停止
     director_voice_override: bool | None = None
-    published_playing: int | None = None
+    published_playing: int | tuple[int | None, float, float] | None = None
     playing_seq: int = 0
     published_timing: str = ""
     # 再開したセッションの ID。タイミング記録があれば、チャット画面で再生できる
@@ -476,12 +477,13 @@ class WebSession:
     def live_chart_shown(self) -> bool:
         return bool(self.published_timing) and not self.published_timing.startswith("replay")
     def close_voice(self) -> None:
-        if self.voice is not None:
-            self.voice.close(wait=False)
+        voice, relay = self.voice, self.relay
         self.voice = None
         self.voice_enabled = False
-        if self.relay is not None:
-            self.relay.clear()
+        if voice is not None:
+            voice.close(wait=False)
+        if relay is not None:
+            relay.clear()
 
     def configure_voice(self, enabled: bool) -> str:
         """読み上げを有効化。できないときは理由を返す（一部の ENGINE を外したときは通知を返して有効のまま）。"""
@@ -500,20 +502,30 @@ class WebSession:
             skipped = [url for url in configured if url not in urls]
             if skipped:
                 note = f"接続できない VOICEVOX を外しました: {', '.join(skipped)}"
-            self.relay = self.relay or AudioRelay()
-            self.voice = VoiceReader(
+            relay = AudioRelay()
+
+            def push_segment(segment: AudioSegment) -> None:
+                relay.push(segment, voice.tags.get(segment.path))
+
+            def finish_utterance(path: Path) -> None:
+                voice.tags.pop(path, None)
+
+            voice = VoiceReader(
                 self.root,
                 mapping,
                 base_url=urls,
                 play=False,
                 dictionary=load_voice_dictionary(self.root, self.org_id),
                 roles=load_voice_roles(self.root, self.org_id),
-                on_utterance=self._push_utterance,
+                on_utterance=finish_utterance,
+                on_segment=push_segment,
                 monitor=engine_monitor(configured),
                 standby=skipped,
             )
             state = self.engine.state if self.engine is not None else None
-            self.relay.timeline = self.voice.timeline
+            self.voice = voice
+            self.relay = relay
+            relay.timeline = voice.timeline
             if state is not None and state.logger is not None:
                 self.voice.begin_session(state.logger.session_id)
         self.voice_enabled = self.director_voice_override is not False
@@ -561,11 +573,6 @@ class WebSession:
         self.voice_enabled = bool(switch and self.voice is not None)
         state_text = "ON" if switch else "OFF"
         self.renderer.add_note(f"ディレクター指示で読み上げを {state_text} に切替えました")
-
-    def _push_utterance(self, path: Path) -> None:
-        voice, relay = self.voice, self.relay
-        if relay is not None:
-            relay.push(path, voice.tags.pop(path, None) if voice is not None else None)
 
     def feed_voice(self, event: EngineEvent) -> None:
         self._apply_director_voice_switch(event)
@@ -1104,6 +1111,11 @@ def _playing_update(session: WebSession):
     session.published_playing = playing
     session.playing_seq += 1
     # 同じ発言番号を続けて送っても change が発火するよう、連番を付ける
+    if isinstance(playing, tuple):
+        tag, start, end = playing
+        if tag is not None:
+            return f"{session.playing_seq}:{tag}:{start:.6f}:{end:.6f}"
+        return f"{session.playing_seq}:"
     return f"{session.playing_seq}:{'' if playing is None else playing}"
 
 

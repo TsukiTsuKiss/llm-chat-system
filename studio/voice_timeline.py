@@ -188,8 +188,12 @@ def playback_model(events: list[dict[str, Any]], *, include_unrecorded: bool = T
             continue
         start = _play_number(event.get("t"))
         if kind == "play_start":
-            duration = _play_number(utterances.get(filename, {}).get("duration"))
-            play = {"start": start, "end": start + duration, "file": filename, "offset": 0.0}
+            duration = _play_number(event.get("duration"), _play_number(utterances.get(filename, {}).get("duration")))
+            play = {
+                "start": start, "end": start + duration, "file": filename,
+                "offset": max(0.0, _play_number(event.get("offset"))),
+                "_segment": "duration" in event,
+            }
             plays.append(play)
             browser_plays.append(play)
         elif kind == "speaker_play" and not event.get("failed"):
@@ -202,11 +206,13 @@ def playback_model(events: list[dict[str, Any]], *, include_unrecorded: bool = T
         elif kind == "play_stop":
             for play in reversed(browser_plays):
                 if play["file"] == filename and play["start"] <= start and not play.get("_stopped"):
-                    play["end"] = max(play["start"], start)
+                    end = max(play["start"], start)
+                    play["end"] = min(play["end"], end) if play["_segment"] else end
                     play["_stopped"] = True
                     break
     for play in browser_plays:
         play.pop("_stopped", None)
+        play.pop("_segment", None)
     if include_unrecorded:
         played: dict[str, float] = {}
         for play in plays:

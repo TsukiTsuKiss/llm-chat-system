@@ -130,6 +130,129 @@ def test_voice_progress_reports_chunk_only_when_playback_starts(tmp_path: Path, 
     )
 
 
+def test_browser_first_segment_is_ready_before_remaining_synthesis(tmp_path: Path, monkeypatch):
+    import threading
+
+    from studio.session_report import read_jsonl
+    from studio.voice_timeline import playback_model
+    from studio.web_ui import WebSession, audio_started_update, audio_finished_update, next_audio_update
+
+    release = threading.Event()
+    first_ready = threading.Event()
+    second_ready = threading.Event()
+    segments: list[voice.AudioSegment] = []
+    first_wav = _wav(b"\x01\x00" * 24000)
+    second_wav = _wav(b"\x02\x00" * 24000)
+    monkeypatch.setattr(voice, "split_for_speech", lambda _text: ["first。", "second。"])
+
+    def synthesize(text, *_args):
+        if text == "second。":
+            assert release.wait(timeout=5)
+            return second_wav
+        return first_wav
+
+    def push(segment):
+        segments.append(segment)
+        first_ready.set()
+        if len(segments) == 2:
+            second_ready.set()
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=False, on_segment=push)
+    path = tmp_path / "sessions" / "audio" / "early" / "01_a.wav"
+    try:
+        reader.handle(EngineEvent("session_start", {"session_id": "early"}))
+        reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": "first。second。"}))
+        assert first_ready.wait(timeout=5)
+        assert len(segments) == 1
+        assert segments[0].wav == first_wav
+        assert path.read_bytes() == first_wav
+        relay = voice.AudioRelay()
+        relay.timeline = reader.timeline
+        session = WebSession(root=tmp_path, relay=relay, voice_enabled=True)
+        relay.push(segments[0], 4)
+        audio, playing = next_audio_update(session)
+        assert audio[0] == 24000 and len(audio[1]) == 24000
+        assert playing == "1:4:0.000000:0.461538"
+        assert relay.playing_tag == (4, 0.0, 6 / 13)
+        audio_started_update(session)
+        audio_finished_update(session)
+        release.set()
+        assert second_ready.wait(timeout=5)
+        assert len(segments) == 2
+        assert segments[1].wav == second_wav
+        assert segments[1].offset == 1.0
+        assert path.read_bytes() == join_wavs([first_wav, second_wav])
+        relay.push(segments[1], 4)
+        audio, playing = next_audio_update(session)
+        assert audio[0] == 24000 and len(audio[1]) == 24000
+        assert playing.endswith(":4:0.461538:1.000000")
+        audio_started_update(session)
+        audio_finished_update(session)
+    finally:
+        release.set()
+        reader.close()
+
+    events = read_jsonl(path.parent / "timeline.jsonl")
+    plays = playback_model(events)["plays"]
+    assert [play["offset"] for play in plays] == [0.0, 1.0]
+    assert len(plays) == 2
+
+
+def test_browser_segments_keep_order_after_failed_chunk(tmp_path: Path, monkeypatch):
+    first_wav, last_wav = _wav(b"\x01\x00" * 24), _wav(b"\x02\x00" * 24)
+    segments: list[voice.AudioSegment] = []
+    monkeypatch.setattr(voice, "split_for_speech", lambda text: text.split("|"))
+
+    def synthesize(text, *_args):
+        if text == "failed":
+            raise urllib.error.HTTPError("http://voice", 400, "bad text", {}, None)
+        return first_wav if text == "first" else last_wav
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=False, on_segment=segments.append)
+    reader.handle(EngineEvent("session_start", {"session_id": "ordered"}))
+    reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": "first|failed|last"}), 0)
+    reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": "last"}), 1)
+    reader.close()
+    assert [s.path.name for s in segments] == ["01_a.wav", "01_a.wav", "02_a.wav"]
+    assert [s.wav for s in segments] == [first_wav, last_wav, last_wav]
+    assert segments[0].path.read_bytes() == join_wavs([first_wav, last_wav])
+
+
+def test_browser_stopped_synthesis_preserves_already_played_audio(tmp_path: Path, monkeypatch):
+    import threading
+
+    entered, release, first_ready = threading.Event(), threading.Event(), threading.Event()
+    segments: list[voice.AudioSegment] = []
+    wav = _wav(b"\x01\x00" * 24)
+    monkeypatch.setattr(voice, "split_for_speech", lambda text: ["first", "second"])
+
+    def synthesize(text, *_args):
+        if text == "second":
+            entered.set()
+            assert release.wait(timeout=5)
+        return wav
+
+    def push(segment):
+        segments.append(segment)
+        first_ready.set()
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=False, on_segment=push)
+    try:
+        reader.handle(EngineEvent("session_start", {"session_id": "stopped"}))
+        reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": "first second"}))
+        assert first_ready.wait(timeout=5)
+        assert entered.wait(timeout=5)
+        reader.cancel()
+    finally:
+        release.set()
+        reader.close()
+    assert len(segments) == 1
+    assert segments[0].path.read_bytes() == wav
+
+
 def test_drain_waits_for_synthesis_and_playback_and_keeps_session(tmp_path: Path, monkeypatch):
     import threading
 
@@ -1419,6 +1542,88 @@ def test_replay_page_sorts_scripts_and_uses_speaker_chunk_offsets():
             browser.close()
 
 
+def test_live_segment_completion_and_replay_reading_progress():
+    from playwright.sync_api import sync_playwright
+    from studio.voice_timeline import _render_page, playback_model
+
+    events = [
+        {"kind": "step_start", "t": 0, "talent_id": "a"},
+        {"kind": "step_done", "t": 1, "talent_id": "a"},
+        {"kind": "turn_end", "t": 1.1},
+        {"kind": "utterance_partial", "t": 2, "file": "01_a.wav", "duration": 1},
+        {"kind": "play_start", "t": 2, "file": "01_a.wav", "offset": 0, "duration": 1},
+        {"kind": "play_stop", "t": 3, "file": "01_a.wav"},
+    ]
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium がインストールされていません")
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.set_content(_render_page({"live": True, "events": events}))
+            assert page.evaluate("model.ready") is False
+            events += [
+                {"kind": "utterance", "t": 4, "file": "01_a.wav", "duration": 2, "chunks": [[6, 1], [4, 1]]},
+                {"kind": "play_start", "t": 5, "file": "01_a.wav", "offset": 1, "duration": 1},
+            ]
+            assert page.evaluate("(events) => buildModel(events).ready", events) is False
+            events.append({"kind": "play_stop", "t": 6.4, "file": "01_a.wav"})
+            result = page.evaluate(
+                "(events) => { const m = buildModel(events); now = 5.5; "
+                "return [m.ready, m.plays.map(p => [p.start, p.end]), readingProgress(m.plays[1])]; }",
+                events,
+            )
+            assert result[0] is True
+            assert result[1] == [[2, 3], [5, 6]]
+            assert result[2] == pytest.approx(0.8)
+            assert [(p["start"], p["end"]) for p in playback_model(events)["plays"]] == [(2, 3), (5, 6)]
+        finally:
+            browser.close()
+
+
+def test_timeline_divides_playback_bars_without_changing_playback():
+    from playwright.sync_api import sync_playwright
+    from studio.voice_timeline import _render_page, playback_model
+
+    events = [
+        {"kind": "utterance", "t": 0, "file": "01_a.wav", "duration": 6, "chunks": [[3, 1], [4, 2], [5, 3]]},
+        {"kind": "play_start", "t": 1, "file": "01_a.wav", "offset": 0, "duration": 1},
+        {"kind": "play_stop", "t": 2, "file": "01_a.wav"},
+        {"kind": "play_start", "t": 3, "file": "01_a.wav", "offset": 1, "duration": 5},
+        {"kind": "play_stop", "t": 8, "file": "01_a.wav"},
+        {"kind": "end", "t": 9},
+    ]
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium がインストールされていません")
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.set_content(_render_page({"events": events, "names": {"a": "話者"}}))
+            assert page.evaluate("model.plays.map(p => [p.start, p.end])") == [[1, 2], [3, 8]]
+            assert page.evaluate("model.lanes.at(-1).bars.map(b => [b.start, b.end, b.label])") == [
+                [1, 2, "話者"], [3, 5, "話者"], [5, 8, "話者"],
+            ]
+            assert playback_model(events)["utterance_starts"] == [1]
+            assert page.evaluate("""() => {
+                const calls = [];
+                const original = CanvasRenderingContext2D.prototype.fillText;
+                CanvasRenderingContext2D.prototype.fillText = function(text, ...args) {
+                    if (text === "話者") calls.push(text);
+                    return original.call(this, text, ...args);
+                };
+                now = 9; render();
+                CanvasRenderingContext2D.prototype.fillText = original;
+                return calls.length;
+            }""") == 3
+            assert page.evaluate("""() => playbackBars({
+                start: 10, end: 12, offset: 2, chunks: [[3, 1], [4, 2], [5, 3]]
+            }).map(b => [b.start, b.end])""") == [[10, 11], [11, 12]]
+            assert page.evaluate("playbackBars({start: 1, end: 2}).length") == 1
+        finally:
+            browser.close()
+
+
 def test_shared_replay_navigation_in_browser_and_terminal(tmp_path: Path):
     from playwright.sync_api import sync_playwright
     from studio.terminal_replay import ReplayPlan, ReplayPlay
@@ -2377,8 +2582,8 @@ def test_web_session_voice_pushes_utterance_to_relay(studio_root: Path, monkeypa
         time.sleep(0.05)
     session.close_voice()
 
-    assert path is not None
-    assert path.parent.name == session.engine.state.logger.session_id
+    assert isinstance(path, voice.AudioSegment)
+    assert path.path.parent.name == session.engine.state.logger.session_id
 
 
 def test_web_session_voice_without_mapping_adds_note(studio_root: Path):

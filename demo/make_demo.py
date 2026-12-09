@@ -378,7 +378,7 @@ def scene_chat(d: Demo, args) -> None:
     d.caption("各人材が順番に回答します（ストリーミング表示・所要時間・トークン・コスト付き）", 4.0)
     wait_chat_idle(d, sent_from)
     if not args.no_voice:
-        d.caption("発言間は瞬時に移動し、同じ発言内の読み上げ位置はゆっくり追従します", 3.0)
+        d.caption("先頭の音声区切りから再生。タイムラインには区切りごとに話者名を表示します", 3.0)
         wait_reading_done(d)
     # 以降のシーンで不要な検索が走らないように戻す
     page.get_by_label("ウェブ検索").uncheck()
@@ -873,13 +873,13 @@ def build_voice_track(root: Path, offset: float, out_wav: Path) -> bool:
         print(f"[demo] 読み上げのセッションが複数あります。最初のものだけを使います: {audio_dirs[0].name}")
     audio_dir = audio_dirs[0]
 
-    clips: list[tuple[float, Path]] = []
+    clips: list[tuple[float, Path, float, float | None]] = []
     for line in (audio_dir / "timeline.jsonl").read_text(encoding="utf-8").splitlines():
         event = json.loads(line)
         if event.get("kind") == "play_start" and event.get("file"):
             path = audio_dir / event["file"]
             if path.is_file():
-                clips.append((offset + float(event["t"]), path))
+                clips.append((offset + float(event["t"]), path, float(event.get("offset", 0)), event.get("duration")))
     if not clips:
         return False
 
@@ -892,13 +892,20 @@ def build_voice_track(root: Path, offset: float, out_wav: Path) -> bool:
 
     rate = load(clips[0][1])[0]
     loaded: list[tuple[float, Any]] = []
-    for start, path in clips:
+    for start, path, audio_offset, duration in clips:
         clip_rate, data = load(path)
+        begin = max(0, round(audio_offset * clip_rate))
+        end = begin + round(float(duration) * clip_rate) if duration is not None else len(data)
+        data = data[begin:end]
+        if not len(data):
+            continue
         if clip_rate != rate:
             positions = np.linspace(0, len(data) - 1, int(len(data) * rate / clip_rate))
             data = np.interp(positions, np.arange(len(data)), data).astype(np.float32)
         loaded.append((max(0.0, start), data))
 
+    if not loaded:
+        return False
     total = int(max(start * rate + len(data) for start, data in loaded)) + rate
     mix = np.zeros(total, dtype=np.float32)
     for start, data in loaded:
