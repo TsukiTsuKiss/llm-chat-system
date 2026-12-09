@@ -25,6 +25,7 @@ from studio.call_context import CallTranscript, call_input, format_call_messages
 from studio.engine import EngineEvent
 from studio.loader import load_session_context
 from studio.terminal_ui import (
+    OrganizationMember,
     OutputToEvents,
     PauseRequest,
     SessionSelector,
@@ -33,7 +34,9 @@ from studio.terminal_ui import (
     TerminalTimeline,
     cell_width,
     draw,
+    draw_selector,
     effective_web_search_for_workflow,
+    _format_member_table,
     initialize_heading_color,
     initialize_name_colors,
     layout,
@@ -1046,6 +1049,115 @@ def test_session_selector_preserves_current_workflow_and_supports_direct(studio_
     assert selector.choose(ctx) == ("solo", "discussion")
     selector.move(-1)
     assert selector.choose(ctx) == ("solo", None)
+
+
+def test_session_selector_shows_member_models_and_only_shows_voice_when_enabled(studio_root: Path, monkeypatch):
+    import studio.terminal_ui as terminal_ui
+
+    org_dir = studio_root / "organizations" / "z_preview"
+    org_dir.mkdir()
+    (org_dir / "config.json").write_text(
+        json.dumps({"talent_ids": ["solo_bot"], "mission": "preview"}),
+        encoding="utf-8",
+    )
+    (org_dir / "model_mapping.json").write_text(
+        json.dumps({"solo_bot": {"assistant": "mock", "model": "demo-model"}}),
+        encoding="utf-8",
+    )
+    (org_dir / "voice_mapping.json").write_text(
+        json.dumps({"solo_bot": {"speaker": 3, "label": "テストボイス"}}),
+        encoding="utf-8",
+    )
+    ctx = load_session_context("solo", studio_root)
+    screens: list[str] = []
+
+    class Screen:
+        def move(self, *_args):
+            pass
+
+        def clrtoeol(self):
+            pass
+
+        def addstr(self, _y, _x, text, *_args):
+            screens.append(text)
+
+        def noutrefresh(self):
+            pass
+
+    monkeypatch.setattr(terminal_ui.curses, "doupdate", lambda: None)
+    without_voice = SessionSelector.open(ctx)
+    without_voice.move(1)
+    draw_selector(Screen(), without_voice, layout(20, 100, False, 0))
+    rendered_without_voice = "".join(screens)
+    assert "ソロBot | mock/demo-model" in rendered_without_voice
+    assert "テストボイス" not in rendered_without_voice
+    assert " | 声" not in rendered_without_voice
+
+    screens.clear()
+    with_voice = SessionSelector.open(ctx, include_voice=True)
+    with_voice.move(1)
+    draw_selector(Screen(), with_voice, layout(20, 100, True, 0))
+    member_line = next(line for line in screens if "ソロBot" in line)
+    assert member_line.index("ソロBot") < member_line.index("テストボイス") < member_line.index("mock/demo-model")
+    header_line = next(line for line in screens if line.startswith("メンバ"))
+    assert header_line.index("メンバ") < header_line.index("声") < header_line.index("モデル")
+
+
+def test_member_table_aligns_name_voice_and_model_columns():
+    members = [
+        OrganizationMember("短名", "テストボイス", "provider/model-a"),
+        OrganizationMember("とても長いメンバ名", "短い声", "provider/a-model-with-a-long-name"),
+    ]
+
+    with_voice = _format_member_table(members, include_voice=True, width=60)
+    voice_starts = [cell_width(line[:line.index(member.voice)]) for line, member in zip(with_voice[1:], members)]
+    model_starts = [cell_width(line[:line.index("provider/")]) for line in with_voice[1:]]
+    assert len(set(voice_starts)) == 1
+    assert len(set(model_starts)) == 1
+
+    without_voice = _format_member_table(members, include_voice=False, width=60)
+    model_starts = [cell_width(line[:line.index("provider/")]) for line in without_voice[1:]]
+    assert len(set(model_starts)) == 1
+
+
+def test_session_selector_shows_workflow_details_below_title_and_instructions(studio_root: Path, monkeypatch):
+    import studio.terminal_ui as terminal_ui
+
+    workflows = studio_root / "workflows"
+    workflows.mkdir()
+    repo_workflows = Path(__file__).resolve().parents[2] / "workflows"
+    shutil.copy2(repo_workflows / "discussion.json", workflows / "discussion.json")
+    ctx = load_session_context("solo", studio_root)
+    selector = SessionSelector.open(ctx)
+    assert selector.choose(ctx) is None
+    selector.move(1)
+    rendered: list[tuple[int, int, str]] = []
+
+    class Screen:
+        def move(self, *_args):
+            pass
+
+        def clrtoeol(self):
+            pass
+
+        def addstr(self, y, x, text, *_args):
+            rendered.append((y, x, text))
+
+        def noutrefresh(self):
+            pass
+
+    monkeypatch.setattr(terminal_ui.curses, "doupdate", lambda: None)
+    draw_selector(Screen(), selector, layout(20, 100, False, 0))
+
+    assert any(y == 0 and "ワークフロー（solo）を選択" in text for y, _x, text in rendered)
+    assert any(y == 1 and "Enter: 決定" in text for y, _x, text in rendered)
+    assert not any(y < 2 and x > 0 for y, x, _text in rendered)
+    detail_text = "".join(text for y, _x, text in rendered if y >= 2)
+    assert "ワークフロー情報" in detail_text
+    assert "自由討議" in detail_text
+    assert "全参加者が serial 順に意見を述べる" in detail_text
+    assert "participant: 議論参加者" in detail_text
+    assert "ソロBot" not in detail_text
 
 
 def test_cli_workflow_search_default_and_explicit_overrides(studio_root: Path):

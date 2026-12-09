@@ -26,10 +26,13 @@ from studio.loader import (
     available_workflows_for_org,
     list_organizations,
     list_workflows,
+    load_model_mapping,
+    load_organization_config,
     load_session_context,
+    load_workflow,
 )
-from studio.validation import StudioValidationError
-from studio.voice import VoiceProgress, VoiceReader
+from studio.validation import StudioValidationError, ValidationReport
+from studio.voice import VoiceProgress, VoiceReader, entry_labels, load_voice_mapping
 
 HISTORY_CHARS = 100_000
 PLAYBACK_JOIN_GAP = 0.25
@@ -661,6 +664,20 @@ class Layout:
     voice_height: int
 
 
+@dataclass(frozen=True)
+class WorkflowInfo:
+    name: str
+    description: str
+    roles: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class OrganizationMember:
+    name: str
+    voice: str
+    model: str
+
+
 @dataclass
 class SessionSelector:
     organizations: list[str]
@@ -668,13 +685,24 @@ class SessionSelector:
     index: int
     stage: str = "organization"
     org_id: str = ""
+    member_info: dict[str, tuple[list[OrganizationMember], str | None]] = field(default_factory=dict)
+    include_voice: bool = False
+    workflow_info: dict[str, WorkflowInfo] = field(default_factory=dict)
 
     @classmethod
-    def open(cls, ctx: SessionContext) -> SessionSelector:
+    def open(cls, ctx: SessionContext, *, include_voice: bool = False) -> SessionSelector:
         organizations = list_organizations(ctx.root)
         workflows = [""] + available_workflows_for_org(ctx.root, ctx.org_id)
         index = organizations.index(ctx.org_id) if ctx.org_id in organizations else 0
-        return cls(organizations, workflows, index)
+        member_info = {
+            org_id: _organization_member_info(ctx, org_id, include_voice=include_voice)
+            for org_id in organizations
+        }
+        workflow_info = _load_workflow_info(ctx, workflows[1:])
+        return cls(
+            organizations, workflows, index, member_info=member_info, include_voice=include_voice,
+            workflow_info=workflow_info,
+        )
 
     @property
     def choices(self) -> list[str]:
@@ -688,13 +716,119 @@ class SessionSelector:
         if not self.choices:
             return None
         if self.stage == "organization":
-            self.org_id = self.organizations[self.index]
+            org_id = self.organizations[self.index]
+            workflows = [""] + available_workflows_for_org(ctx.root, org_id)
+            workflow_info = _load_workflow_info(ctx, workflows[1:])
+            previous = (ctx.workflow_id or "") if org_id == ctx.org_id else ""
+            self.org_id = org_id
             self.stage = "workflow"
-            self.workflows = [""] + available_workflows_for_org(ctx.root, self.org_id)
-            previous = (ctx.workflow_id or "") if self.org_id == ctx.org_id else ""
-            self.index = self.workflows.index(previous) if previous in self.workflows else 0
+            self.workflows = workflows
+            self.workflow_info = workflow_info
+            self.index = workflows.index(previous) if previous in workflows else 0
             return None
         return self.org_id, self.workflows[self.index] or None
+
+
+def _load_workflow_info(ctx: SessionContext, workflow_ids: list[str]) -> dict[str, WorkflowInfo]:
+    result = {}
+    for workflow_id in workflow_ids:
+        report = ValidationReport()
+        workflow = load_workflow(workflow_id, ctx.root, report)
+        if not isinstance(workflow, dict):
+            continue
+        slots = workflow.get("slots", {})
+        if not isinstance(slots, dict):
+            slots = {}
+        roles = tuple(
+            f"{slot_id}: {slot.get('description', slot_id)}"
+            for slot_id, slot in slots.items()
+            if isinstance(slot_id, str) and isinstance(slot, dict)
+        )
+        name = workflow.get("name")
+        description = workflow.get("description")
+        result[workflow_id] = WorkflowInfo(
+            name=name if isinstance(name, str) else workflow_id,
+            description=description if isinstance(description, str) else "",
+            roles=roles,
+        )
+    return result
+
+
+def _organization_member_info(
+    ctx: SessionContext, org_id: str, *, include_voice: bool,
+) -> tuple[list[OrganizationMember], str | None]:
+    report = ValidationReport()
+    org = load_organization_config(org_id, ctx.root, report)
+    if not isinstance(org, dict):
+        return [], "組織設定を読み込めません"
+    mapping = load_model_mapping(org_id, ctx.root, report, ctx.mapping_profile)
+    voices = load_voice_mapping(ctx.root, org_id) if include_voice else {}
+    talent_ids = org.get("talent_ids") or []
+    if not isinstance(talent_ids, list):
+        return [], "メンバ設定を読み込めません"
+    if not talent_ids:
+        return [], "メンバなし"
+
+    members = []
+    for talent_id in talent_ids:
+        if not isinstance(talent_id, str):
+            continue
+        talent = ctx.talents.get(talent_id, {})
+        name = talent.get("name", talent_id) if isinstance(talent, dict) else talent_id
+        if not isinstance(name, str):
+            name = talent_id
+        entry = mapping.get(talent_id, {})
+        if not isinstance(entry, dict):
+            entry = {}
+        assistant = entry.get("assistant", "")
+        model = entry.get("model", "")
+        assistant = assistant if isinstance(assistant, str) else ""
+        model = model if isinstance(model, str) else ""
+        model_label = f"{assistant}/{model}" if assistant and model else assistant or model or "未設定"
+        voice_label = ""
+        if include_voice:
+            voice = voices.get(talent_id)
+            labels = entry_labels(voice) if isinstance(voice, dict) else []
+            voice_label = " / ".join(labels) if labels else (
+                f"話者 {voice['speaker']}" if isinstance(voice, dict) else "なし"
+            )
+        members.append(OrganizationMember(name, voice_label, model_label))
+    return (members, None) if members else ([], "メンバ情報がありません")
+
+
+def _format_member_table(
+    members: list[OrganizationMember], *, include_voice: bool, width: int,
+) -> list[str]:
+    separator_width = 6 if include_voice else 3
+    model_min_width = min(14, max(1, width - separator_width - 2))
+    fixed_width = max(1, width - separator_width - model_min_width)
+    name_natural = max([cell_width("メンバ"), *(cell_width(member.name) for member in members)])
+    name_width = min(name_natural, fixed_width)
+    voice_width = 0
+    if include_voice:
+        voice_natural = max([cell_width("声"), *(cell_width(member.voice) for member in members)])
+        if name_natural + voice_natural <= fixed_width:
+            name_width = name_natural
+            voice_width = voice_natural
+        else:
+            voice_width = min(voice_natural, max(1, fixed_width // 2))
+            name_width = min(name_natural, max(1, fixed_width - voice_width))
+            voice_width = min(voice_natural, max(1, fixed_width - name_width))
+
+    def pad_column(value: str, column_width: int) -> str:
+        visible = wrap_cells(value, column_width)[0]
+        return visible + " " * max(0, column_width - cell_width(visible))
+
+    def row(name: str, voice: str, model: str) -> str:
+        prefix = pad_column(name, name_width)
+        if include_voice:
+            prefix += " | " + pad_column(voice, voice_width)
+        prefix += " | "
+        return prefix + wrap_cells(model, max(1, width - cell_width(prefix)))[0]
+
+    rows = [row("メンバ", "声", "モデル")]
+    rows.extend(row(member.name, member.voice, member.model) for member in members)
+    return rows
 
 
 def effective_web_search_for_workflow(ctx: SessionContext, requested: bool | None) -> bool:
@@ -899,25 +1033,94 @@ def draw(
 def draw_selector(screen: curses.window, selector: SessionSelector, size: Layout) -> None:
     if size.height < 6 or size.width < 39:
         lines = ["端末を広げてください", "Esc: 戻る / Ctrl-Q: 終了"]
+        for y in range(size.height):
+            screen.move(y, 0)
+            screen.clrtoeol()
+            if y < len(lines):
+                screen.addstr(y, 0, wrap_cells(lines[y], size.width)[0])
     else:
         label = "組織" if selector.stage == "organization" else f"ワークフロー（{selector.org_id}）"
-        lines = [f"[{label}を選択]", "上下: 選択  Enter: 決定  Esc: 戻る"]
         choices = selector.choices
-        if not choices:
-            lines.append("選択できる組織がありません")
-        else:
-            visible_count = size.height - 3
+        left_width = max(15, min(28, size.width // 3))
+        detail_x = left_width + 2
+        detail_width = size.width - detail_x
+        selected_org = (
+            selector.organizations[selector.index]
+            if selector.stage == "organization" and choices
+            else selector.org_id
+        )
+        title = f"[{label}を選択 ({selector.index + 1}/{len(choices)})]" if choices else f"[{label}を選択]"
+        instructions = "上下: 選択  Enter: 決定  Esc: 戻る"
+        choice_lines = []
+        if choices:
+            visible_count = size.height - 2
             top = max(0, selector.index - visible_count + 1)
-            for index in range(top, min(len(choices), top + visible_count)):
-                choice = choices[index] or "直接送信（全ロール）"
-                lines.append(("> " if index == selector.index else "  ") + choice)
-            if top or top + visible_count < len(choices):
-                lines.append(f"{selector.index + 1} / {len(choices)}")
-    for y in range(size.height):
-        screen.move(y, 0)
-        screen.clrtoeol()
-        if y < len(lines):
-            screen.addstr(y, 0, wrap_cells(lines[y], size.width)[0])
+            choice_lines.extend(
+                ("> " if index == selector.index else "  ")
+                + (choice or "直接送信（全ロール）")
+                for index, choice in enumerate(choices[top:top + visible_count], start=top)
+            )
+        else:
+            choice_lines.append("選択できる組織がありません")
+
+        if selector.stage == "organization":
+            members, message = selector.member_info.get(selected_org, ([], None))
+            detail_lines = (
+                _format_member_table(members, include_voice=selector.include_voice, width=detail_width)
+                if members
+                else [message or "メンバ情報がありません"]
+            )
+        else:
+            workflow_id = choices[selector.index] if choices else ""
+            if not workflow_id:
+                details = [
+                    "ワークフロー情報",
+                    "名前: 直接送信（全ロール）",
+                    "説明: ワークフローを使わず組織の全メンバへ送信",
+                ]
+                roles = ()
+            else:
+                info = selector.workflow_info.get(workflow_id)
+                details = [
+                    "ワークフロー情報",
+                    f"名前: {info.name if info else workflow_id}",
+                    f"説明: {info.description if info and info.description else '（説明なし）'}",
+                ]
+                roles = info.roles if info else ()
+            capacity = size.height - 2
+            detail_lines = [
+                line
+                for detail in details
+                for line in wrap_cells(detail, detail_width)
+            ]
+            role_lines = [
+                line
+                for detail in ("役割:", *(f"  {role}" for role in roles))
+                for line in wrap_cells(detail, detail_width)
+            ] if roles else []
+            if role_lines and len(detail_lines) + len(role_lines) <= capacity:
+                detail_lines.extend(role_lines)
+
+        capacity = size.height - 2
+        if len(detail_lines) > capacity:
+            detail_lines = detail_lines[:capacity]
+            if detail_lines:
+                detail_lines[-1] = wrap_cells(detail_lines[-1], max(1, detail_width - 1))[0] + "…"
+
+        for y in range(size.height):
+            screen.move(y, 0)
+            screen.clrtoeol()
+            if y == 0:
+                screen.addstr(y, 0, wrap_cells(title, size.width)[0])
+            elif y == 1:
+                screen.addstr(y, 0, wrap_cells(instructions, size.width)[0])
+            elif y >= 2:
+                row = y - 2
+                if row < len(choice_lines):
+                    screen.addstr(y, 0, wrap_cells(choice_lines[row], left_width)[0])
+                screen.addstr(y, left_width, "|")
+                if row < len(detail_lines):
+                    screen.addstr(y, detail_x, detail_lines[row])
     if size.height:
         screen.move(0, 0)
     screen.noutrefresh()
@@ -1213,18 +1416,22 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                         }[key]
                         selector.move(delta)
                     elif key in ("\n", "\r", curses.KEY_ENTER):
-                        selection = selector.choose(ctx)
-                        if selection is not None:
-                            org_id, workflow_id = selection
-                            target = load_target(org_id, workflow_id)
-                            if target is not None:
-                                if selector_operation != "select":
-                                    call_form = CallForm(target, operation=selector_operation)
-                                else:
-                                    pending_context = target
-                                    model.add("通知", "切替を予約しました。回答・読み上げの完了を待ちます")
-                            selector = None
-                            selector_operation = "select"
+                        try:
+                            selection = selector.choose(ctx)
+                        except (OSError, ValueError) as exc:
+                            model.add("エラー", f"選択肢を読み込めません: {exc}")
+                        else:
+                            if selection is not None:
+                                org_id, workflow_id = selection
+                                target = load_target(org_id, workflow_id)
+                                if target is not None:
+                                    if selector_operation != "select":
+                                        call_form = CallForm(target, operation=selector_operation)
+                                    else:
+                                        pending_context = target
+                                        model.add("通知", "切替を予約しました。回答・読み上げの完了を待ちます")
+                                selector = None
+                                selector_operation = "select"
                 elif call_form is not None and call_form.stage != "topic":
                     if key == "\x1b":
                         call_form = None
@@ -1274,9 +1481,9 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                         model.add("通知", "切替待ちです。取り消すには /cancel-switch を入力してください")
                     else:
                         try:
-                            selector = SessionSelector.open(ctx)
+                            selector = SessionSelector.open(ctx, include_voice=args.voice)
                             selector_operation = "select"
-                        except OSError as exc:
+                        except (OSError, ValueError) as exc:
                             model.add("エラー", f"選択肢を読み込めません: {exc}")
                 elif key in ("\n", "\r", curses.KEY_ENTER) and not model.closing:
                     submitted = text.strip()
@@ -1331,9 +1538,9 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                             else:
                                 if len(parts) == 1:
                                     try:
-                                        selector = SessionSelector.open(ctx)
+                                        selector = SessionSelector.open(ctx, include_voice=args.voice)
                                         selector_operation = operation
-                                    except OSError as exc:
+                                    except (OSError, ValueError) as exc:
                                         model.add("エラー", f"選択肢を読み込めません: {exc}")
                                 elif len(parts) == 3:
                                     org_id, workflow_id = parts[1:]
@@ -1367,9 +1574,9 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                             model.add("通知", "切替待ちです。取り消すには /cancel-switch を入力してください")
                         else:
                             try:
-                                selector = SessionSelector.open(ctx)
+                                selector = SessionSelector.open(ctx, include_voice=args.voice)
                                 selector_operation = "select"
-                            except OSError as exc:
+                            except (OSError, ValueError) as exc:
                                 model.add("エラー", f"選択肢を読み込めません: {exc}")
                         text, cursor = "", 0
                     elif submitted and (not model.busy or model.awaiting):
