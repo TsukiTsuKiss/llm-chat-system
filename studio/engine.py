@@ -97,6 +97,7 @@ class SessionEngine:
     def __init__(self, ctx: SessionContext) -> None:
         self.ctx = ctx
         self.state: EngineState | None = None
+        self.on_stream_chunk: Callable[[str, str], None] | None = None
 
     def _build_system_prompt(
         self,
@@ -943,6 +944,8 @@ class SessionEngine:
 
         def on_chunk(text: str) -> None:
             chunk_buffer.append(text)
+            if self.on_stream_chunk is not None:
+                self.on_stream_chunk(talent_id, text)
 
         try:
             if assistant == "mock":

@@ -21,7 +21,7 @@ import wave
 from collections import deque
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from types import TracebackType
@@ -828,6 +828,17 @@ class _VoiceBarrier:
     done: threading.Event
 
 
+@dataclass
+class _StreamSpeech:
+    talent_id: str
+    entry: dict[str, Any]
+    path: Path
+    strip_backstage: bool
+    pending: str = ""
+    stopped: bool = False
+    chunks: list[tuple[str, Future[bytes | None]]] = field(default_factory=list)
+
+
 class VoiceReader:
     """step_done イベントを順に音声化し、wav を保存する。play=True でサーバー側スピーカーも鳴らす。
 
@@ -886,9 +897,11 @@ class VoiceReader:
         self.tags: dict[Path, Any] = {}
         self._actions: dict[str, str] = {}
         self._slots: dict[str, str] = {}
-        self._queue: queue.Queue[tuple[Path, str, dict[str, Any]] | _VoiceBarrier | None] = queue.Queue()
+        self._queue: queue.Queue[tuple[Path, list[str], dict[str, Any], list[Future[bytes | None]]] | _VoiceBarrier | None] = queue.Queue()
         self._pending: queue.Queue[tuple[Path, list[Future[bytes | None]], list[str]] | _VoiceBarrier | None] = queue.Queue()
         self._tasks: queue.Queue[tuple[str, dict[str, Any], Future[bytes | None], str] | None] = queue.Queue()
+        self._stream_lock = threading.RLock()
+        self._stream_speech: _StreamSpeech | None = None
         self._playback: queue.Queue[tuple[bytes, str, str, int, float, int, int] | _VoiceBarrier | None] = queue.Queue()
         self._engine_workers = [
             threading.Thread(target=self._engine_loop, daemon=True) for _ in range(len(urls) + len(self._removed))
@@ -911,6 +924,48 @@ class VoiceReader:
     def mark_turn_end(self) -> None:
         self.timeline.add("turn_end", **({"turn": self._turn} if self._turn is not None else {}))
 
+    def discard_stream_speech(self) -> None:
+        with self._stream_lock:
+            speech, self._stream_speech = self._stream_speech, None
+            if speech is not None:
+                for _, future in speech.chunks:
+                    future.cancel()
+
+    def begin_stream_speech(self, talent_id: str) -> None:
+        with self._stream_lock:
+            self.discard_stream_speech()
+            entry = self._mapping.get(talent_id)
+            if entry is None or self._out_dir is None or self._failed:
+                return
+            when_action = entry.get("when_action")
+            if when_action and when_action not in self._actions.get(talent_id, ""):
+                return
+            entry, _ = resolve_voice_entry(entry, self._actions.get(talent_id, ""), self._slots.get(talent_id, ""), self._roles)
+            self._stream_speech = _StreamSpeech(
+                talent_id, entry, self._out_dir / f"{self._count + 1:02d}_{talent_id}.wav", not when_action,
+            )
+
+    def stream_speech_chunk(self, talent_id: str, text: str) -> None:
+        with self._stream_lock:
+            speech = self._stream_speech
+            if speech is None or speech.talent_id != talent_id or speech.stopped or self._failed:
+                return
+            speech.pending += text
+            while match := re.search(r"[。！？]", speech.pending):
+                raw, speech.pending = speech.pending[:match.end()], speech.pending[match.end():]
+                if "```" in raw:
+                    speech.stopped = True
+                    return
+                cleaned = clean_for_speech(raw, strip_backstage=speech.strip_backstage)
+                chunks = split_for_speech(apply_dictionary(cleaned, self._dictionary), limit=1)
+                if not chunks:
+                    speech.stopped = True
+                    return
+                for chunk in chunks:
+                    future: Future[bytes | None] = Future()
+                    speech.chunks.append((chunk, future))
+                    self._tasks.put((chunk, speech.entry, future, speech.path.name))
+
     def handle(self, event: Any, tag: Any = None) -> None:
         if event.type == "session_start":
             self.begin_session(event.payload["session_id"])
@@ -921,12 +976,16 @@ class VoiceReader:
             return
         turn = {"turn": self._turn} if self._turn is not None else {}
         if event.type == "step_start":
+            self.discard_stream_speech()
             self._names[event.payload["talent_id"]] = event.payload.get("display_name") or event.payload["talent_id"]
             self._actions[event.payload["talent_id"]] = event.payload.get("action") or ""
             self._slots[event.payload["talent_id"]] = event.payload.get("slot") or ""
             self.timeline.add(
                 "step_start", talent_id=event.payload["talent_id"], name=event.payload.get("display_name"), **turn
             )
+            return
+        if event.type == "step_error":
+            self.discard_stream_speech()
             return
         if event.type != "step_done" or self._out_dir is None:
             return
@@ -937,14 +996,17 @@ class VoiceReader:
         )
         entry = self._mapping.get(talent_id)
         if entry is None:
+            self.discard_stream_speech()
             return
         # when_action 指定時は、その文字列を含む step だけを本文全体で読む（同じ人材の別 step は読まない）
         when_action = entry.get("when_action")
         if when_action and when_action not in self._actions.get(talent_id, ""):
+            self.discard_stream_speech()
             return
         shown = clean_for_speech(event.payload["text"], strip_backstage=not when_action)
         text = apply_dictionary(shown, self._dictionary)
         if not text:
+            self.discard_stream_speech()
             return
         slot = self._slots.get(talent_id, "")
         entry, variant = resolve_voice_entry(entry, self._actions.get(talent_id, ""), slot, self._roles)
@@ -960,11 +1022,27 @@ class VoiceReader:
             on_queued(talent_id, path.name)
         if tag is not None:
             self.tags[path] = tag
-        self._queue.put((path, text, entry))
+        with self._stream_lock:
+            speech, self._stream_speech = self._stream_speech, None
+        chunks = split_for_speech(text)
+        prepared: list[Future[bytes | None]] = []
+        if speech is not None:
+            sentences = split_for_speech(text, limit=1)
+            if speech.path == path and speech.entry == entry and speech.chunks:
+                for (candidate, future), sentence in zip(speech.chunks, sentences):
+                    if candidate != sentence:
+                        break
+                    prepared.append(future)
+                if prepared:
+                    chunks = sentences
+            for _, future in speech.chunks[len(prepared):]:
+                future.cancel()
+        self._queue.put((path, chunks, entry, prepared))
 
     def close(self, *, wait: bool = True) -> None:
         if not wait:
             self._failed = True
+        self.discard_stream_speech()
         self._queue.put(None)
         if wait:
             for worker in self._workers:
@@ -977,6 +1055,7 @@ class VoiceReader:
     def cancel(self) -> None:
         """Stop queued speech and terminate this reader's active player."""
         self._cancelled.set()
+        self.discard_stream_speech()
         self._failed = True
         self.on_progress = None
         self.on_queued = None
@@ -1023,10 +1102,9 @@ class VoiceReader:
                 continue
             if self._failed:
                 continue
-            path, text, entry = job
-            futures: list[Future[bytes | None]] = []
-            chunks = split_for_speech(text)
-            for chunk in chunks:
+            path, chunks, entry, prepared = job
+            futures = list(prepared)
+            for chunk in chunks[len(prepared):]:
                 future: Future[bytes | None] = Future()
                 self._tasks.put((chunk, entry, future, path.name))
                 futures.append(future)
@@ -1092,6 +1170,8 @@ class VoiceReader:
     def _engine_loop(self) -> None:
         while (task := self._tasks.get()) is not None:
             chunk, entry, future, file = task
+            if not future.set_running_or_notify_cancel():
+                continue
             try:
                 future.set_result(self._synthesize_chunk(chunk, entry, file))
             except Exception as exc:

@@ -579,6 +579,18 @@ class WebSession:
         if self.voice is not None and (self.voice_enabled or event.type == "turn_start"):
             tag = self.renderer.last_done_idx if event.type == "step_done" else None
             self.voice.handle(event, tag)
+            if event.type == "step_start" and self.stream and self.voice_enabled:
+                self.voice.begin_stream_speech(event.payload["talent_id"])
+        elif self.voice is not None and event.type in ("step_done", "step_error"):
+            self.voice.discard_stream_speech()
+
+    def _attach_stream_speech(self, engine: SessionEngine) -> None:
+        def on_chunk(talent_id: str, text: str) -> None:
+            voice = self.voice
+            if self.engine is engine and self.stream and self.voice_enabled and voice is not None:
+                voice.stream_speech_chunk(talent_id, text)
+
+        engine.on_stream_chunk = on_chunk
 
     def mark_turn_end(self) -> None:
         if self.voice is not None:
@@ -637,6 +649,7 @@ class WebSession:
         ctx = self.load_context(org_id, workflow_value)
         MockAssistant.reset()
         self.engine = SessionEngine(ctx)
+        self._attach_stream_speech(self.engine)
         self.org_id = org_id
         self.workflow_id = workflow_id
         self.stream = stream
@@ -690,6 +703,7 @@ class WebSession:
             }
         )
         self.engine = SessionEngine(ctx)
+        self._attach_stream_speech(self.engine)
         self.engine.state = EngineState(
             ctx=ctx,
             logger=None,

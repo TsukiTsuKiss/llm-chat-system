@@ -378,7 +378,8 @@ def scene_chat(d: Demo, args) -> None:
     d.caption("各人材が順番に回答します（ストリーミング表示・所要時間・トークン・コスト付き）", 4.0)
     wait_chat_idle(d, sent_from)
     if not args.no_voice:
-        d.caption("先頭の音声区切りから再生。タイムラインには区切りごとに話者名を表示します", 3.0)
+        d.caption("ストリーミング ON では回答中に音声を先行合成し、回答後に再生します", 3.0)
+        d.caption("タイムラインには音声区切りごとに話者名を表示します", 2.0)
         wait_reading_done(d)
     # 以降のシーンで不要な検索が走らないように戻す
     page.get_by_label("ウェブ検索").uncheck()

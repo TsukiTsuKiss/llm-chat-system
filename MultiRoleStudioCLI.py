@@ -8,7 +8,7 @@ import locale
 import sys
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -199,6 +199,199 @@ def test_browser_first_segment_is_ready_before_remaining_synthesis(tmp_path: Pat
     assert len(plays) == 2
 
 
+@pytest.mark.parametrize("stream", [True, False])
+def test_web_stream_prepares_speech_before_answer_without_early_playback(studio_root: Path, monkeypatch, stream):
+    import threading
+
+    from studio import engine, web_ui
+    from studio.loader import load_session_context
+    from studio.web_ui import WebSession, handle_chat_submit
+
+    talent_id = load_session_context("solo", studio_root).org["talent_ids"][0]
+    (studio_root / "organizations" / "solo" / "voice_mapping.json").write_text(
+        json.dumps({talent_id: {"speaker": 1}}), encoding="utf-8"
+    )
+    release, first_synth, synthesizing, completed = threading.Event(), threading.Event(), threading.Event(), threading.Event()
+    calls: list[str] = []
+    errors: list[BaseException] = []
+    wav = _wav(b"\x01\x00" * 24)
+
+    def invoke(_talent_id, _step_number, *, stream, on_chunk, **_kwargs):
+        if stream:
+            on_chunk("最")
+            on_chunk("初。続")
+            on_chunk("き。")
+        assert release.wait(timeout=10)
+        return engine.InvokeResultShim("最初。続き。", stream=stream)
+
+    def synthesize(text, *_args):
+        calls.append(text)
+        first_synth.set()
+        if len(calls) == 2:
+            synthesizing.set()
+        return wav
+
+    monkeypatch.setattr(engine, "invoke_mock_step", invoke)
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    monkeypatch.setattr(web_ui, "engine_available", lambda _url=None: True)
+    session = WebSession(root=studio_root)
+
+    def run():
+        try:
+            list(handle_chat_submit(session, "質問", org_id="solo", workflow_value="", stream=stream, temperature=0.7, voice=True))
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            completed.set()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        if stream:
+            assert synthesizing.wait(timeout=10)
+            assert calls == ["最初。", "続き。"]
+            assert not completed.is_set()
+            assert session.relay is not None and session.relay.next_if_idle() is None
+        else:
+            assert not first_synth.wait(timeout=0.5)
+        release.set()
+        assert completed.wait(timeout=10)
+        assert not errors
+        assert session.voice is not None
+        session.voice.drain()
+        assert session.relay is not None
+        first = session.relay.next_if_idle()
+        assert isinstance(first, voice.AudioSegment)
+        assert first.path.read_bytes() == (join_wavs([wav, wav]) if stream else wav)
+        assert calls == (["最初。", "続き。"] if stream else ["最初。続き。"])
+    finally:
+        release.set()
+        thread.join(timeout=10)
+        session.close_voice()
+
+
+def test_stream_speech_discards_changed_text_after_final_cleanup(tmp_path: Path, monkeypatch):
+    import threading
+
+    ready = threading.Event()
+    calls: list[str] = []
+    wavs = {"下書き。": _wav(b"\x01\x00" * 24), "本文。": _wav(b"\x02\x00" * 24)}
+
+    def synthesize(text, *_args):
+        calls.append(text)
+        ready.set()
+        return wavs[text]
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    segments: list[voice.AudioSegment] = []
+    reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=False, on_segment=segments.append)
+    try:
+        reader.handle(EngineEvent("session_start", {"session_id": "final"}))
+        reader.handle(EngineEvent("step_start", {"talent_id": "a"}))
+        reader.begin_stream_speech("a")
+        reader.stream_speech_chunk("a", "下書き。")
+        assert ready.wait(timeout=5)
+        assert segments == []
+        reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": "本文。"}))
+        reader.drain()
+        assert calls == ["下書き。", "本文。"]
+        assert len(segments) == 1 and segments[0].wav == wavs["本文。"]
+    finally:
+        reader.close()
+
+
+def test_stream_speech_continues_across_headings_and_reuses_all_chunks(tmp_path: Path, monkeypatch):
+    import threading
+
+    text = "最初の文。次の文。\n\n---\n\n### 1. 見出し\n- 内容です。次もあります。"
+    expected = split_for_speech(clean_for_speech(text), limit=1)
+    calls: list[str] = []
+    ready = threading.Event()
+    segments: list[voice.AudioSegment] = []
+
+    def synthesize(chunk, *_args):
+        calls.append(chunk)
+        if len(calls) == len(expected):
+            ready.set()
+        return _wav(b"\x01\x00" * 24)
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=False, on_segment=segments.append)
+    try:
+        reader.handle(EngineEvent("session_start", {"session_id": "headings"}))
+        reader.handle(EngineEvent("step_start", {"talent_id": "a"}))
+        reader.begin_stream_speech("a")
+        for piece in (text[:5], text[5:20], text[20:]):
+            reader.stream_speech_chunk("a", piece)
+        assert ready.wait(timeout=5)
+        assert calls == expected
+        assert segments == []
+        reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": text}))
+        reader.drain()
+        assert calls == expected
+        assert len(segments) == 2
+    finally:
+        reader.close()
+
+
+def test_stream_speech_stops_at_code_block_but_keeps_prepared_prefix(tmp_path: Path, monkeypatch):
+    import threading
+
+    ready = threading.Event()
+    calls: list[str] = []
+
+    def synthesize(chunk, *_args):
+        calls.append(chunk)
+        ready.set()
+        return _wav(b"\x01\x00" * 24)
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=False)
+    try:
+        reader.handle(EngineEvent("session_start", {"session_id": "code"}))
+        reader.handle(EngineEvent("step_start", {"talent_id": "a"}))
+        reader.begin_stream_speech("a")
+        reader.stream_speech_chunk("a", "最初。```秘密。")
+        reader.stream_speech_chunk("a", "さらに秘密。```\n次。")
+        assert ready.wait(timeout=5)
+        reader.handle(EngineEvent("step_done", {"talent_id": "a", "text": "最初。```秘密。さらに秘密。```\n次。"}))
+        reader.drain()
+        assert calls == ["最初。", "次。"]
+    finally:
+        reader.close()
+
+
+def test_stream_speech_cancels_pending_chunks_on_step_error(tmp_path: Path, monkeypatch):
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+    segments: list[voice.AudioSegment] = []
+
+    def synthesize(text, *_args):
+        calls.append(text)
+        started.set()
+        assert release.wait(timeout=5)
+        return _wav(b"\x01\x00" * 24)
+
+    monkeypatch.setattr(voice, "synthesize", synthesize)
+    reader = VoiceReader(tmp_path, {"a": {"speaker": 1}}, play=False, on_segment=segments.append)
+    try:
+        reader.handle(EngineEvent("session_start", {"session_id": "failed"}))
+        reader.handle(EngineEvent("step_start", {"talent_id": "a"}))
+        reader.begin_stream_speech("a")
+        reader.stream_speech_chunk("a", "最初。次。")
+        assert started.wait(timeout=5)
+        reader.handle(EngineEvent("step_error", {"talent_id": "a"}))
+        release.set()
+        reader.drain()
+        assert calls == ["最初。"]
+        assert segments == []
+    finally:
+        release.set()
+        reader.close()
+
+
 def test_browser_segments_keep_order_after_failed_chunk(tmp_path: Path, monkeypatch):
     first_wav, last_wav = _wav(b"\x01\x00" * 24), _wav(b"\x02\x00" * 24)
     segments: list[voice.AudioSegment] = []

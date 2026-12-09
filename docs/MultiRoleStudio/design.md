@@ -1684,6 +1684,7 @@ AI の変更が常に1コミット=1セッションの粒度で履歴に残り�
 | ENGINE の LED（Web） | チェックボックスの下に ENGINE ごとの LED を表示（消灯=未検出 / 緑=待機 / 赤=合成中、0.5 秒周期で更新、ホバーで URL）。全 ENGINE が赤なら並列合成が効いている。`EngineMonitor` は URL 構成ごとに全セッションで共有 |
 | CLI | `--voice`。step 終了ごとに合成し、`sessions/audio/<session_id>/NN_<talent_id>.wav` に保存、Windows ではサーバー側スピーカーで再生。接続不可時は警告して読み上げなしで続行 |
 | Web | 「読み上げ」チェック。回答完了後、先頭の音声区切りの合成が済むと残りを待たずに `AudioRelay` へ送り、残りも順番に `gr.Audio` で再生する。先頭区切りには複数の短い文が含まれる場合がある。発言全体の wav は引き続き保存し、部分再生のオフセットをタイミング記録に残す。タイミング表示の更新はプレーヤーを触らない。チェック切替・新規チャットでは無音に差し替え、残った wav の autoplay を防ぐ |
+| Web の先行合成 | ストリーミング ON では生成中に文末（。！？）まで届いた部分を投機的に合成する。表示と再生は回答確定後のまま。確定本文に読み上げ前処理と辞書を適用し、先行合成した文が先頭から一致するときだけ再利用し、不一致の残りは合成し直す。途中の出力は後から除去・修正されることがあり、不要な合成が発生しうる。OFF とストリーミングしない並列処理は回答確定後に合成する |
 | 再生バー | 記録された区切りの長さから境界を推定し、再生バーを分けて話者名を繰り返す。表示上の切れ目であり、実際の再生や発言単位の移動は変えない。区切りの記録がない場合は分けない |
 | 構成 | Studio サーバー / VOICEVOX サーバー / ブラウザの 3 台に分離可能（`MultiRoleStudioWeb.py --no-browser --host`）。ブラウザから VOICEVOX へは直接つながない |
 
@@ -1703,7 +1704,11 @@ sequenceDiagram
     participant R as AudioRelay（順番待ち）
     participant B as ブラウザ（gr.Audio）
 
-    E->>V: step_done（発言の全文）
+    opt ストリーミング ON
+        E->>V: 生成中の文（先行合成、再生はしない）
+        V->>X: /audio_query → /synthesis
+    end
+    E->>V: step_done（発言の全文、先行合成を照合）
     V->>V: 前処理・読み辞書・約 60 文字ごとに分割
     par 文ごとに空いている ENGINE へ
         V->>X: /audio_query → /synthesis（文 1）
@@ -1886,7 +1891,7 @@ python MultiRoleStudio.py --org dev_team --workflow dev --topic "バグ修正" -
   ワークフローに `assistant: "human"` の人材や `exit.type: "user"` が含まれる場合は
   バッチ実行不可として起動時にエラーにする（実行途中で入力待ちのまま止まるのを防ぐ）
 
-#### 8.1.1 対話ターミナル版（MultiRoleStudioCLI.py v0.3.0）
+#### 8.1.1 対話ターミナル版（MultiRoleStudioCLI.py v0.3.1）
 
 従来の `MultiRoleStudio.py` を変更せず、別フロントエンドとして追加する。
 `studio/terminal_ui.py` が Python 標準の curses（terminfo 利用）で描画し、会話エンジン・設定・ログ・音声処理は共用する。
