@@ -13,9 +13,9 @@ from typing import Any
 import gradio as gr
 
 from studio.benchmark_ui import BenchmarkJob
-from studio.voice import engine_available
+from studio.voice import DEFAULT_BASE_URL, engine_available, parse_voicevox_urls
 from studio.voice_bench import Sample, fetch_info, make_meta, run_benchmark, write_results
-from studio.voice_engines import EngineConfigError, engine_names_by_url, load_engines, set_enabled
+from studio.voice_engines import EngineConfigError, engine_names_by_url, expand_engine_spec, load_engines, set_enabled
 from studio.voice_stats import EngineStat, collect_synth_stats
 
 RESULTS_DIR = "benchmark_results"
@@ -83,12 +83,14 @@ def engine_overview(root: Path, states: StatesGetter) -> str:
     return "\n".join(lines)
 
 
-def save_enabled(root: Path, selected: list[str] | None) -> str:
+def save_enabled(root: Path, selected: list[str] | None, *, config_is_active: bool = True) -> str:
     try:
         set_enabled(root, selected or [])
     except (EngineConfigError, OSError) as exc:
         return f"❌ 保存できません: {exc}"
-    return "✅ 保存しました。**次回の Studio 起動から**反映されます（起動中の読み上げには影響しません）。"
+    if not config_is_active:
+        return "✅ 保存しました。`--voicevox-url` の指定が優先されるため、この起動中の読み上げ先には反映されません。"
+    return "✅ 保存しました。**次に始まる合成から**反映されます（進行中の合成は現在の ENGINE で完了します）。"
 
 
 def stats_markdown(stats: list[EngineStat], read_sessions: int) -> str:
@@ -330,7 +332,14 @@ def cancel_voice_bench(job: BenchmarkJob) -> str:
     return "実行中ではありません"
 
 
-def build_voice_tab(root: Path, states: StatesGetter, _demo: gr.Blocks) -> None:
+def build_voice_tab(
+    root: Path,
+    states: StatesGetter,
+    _demo: gr.Blocks,
+    *,
+    config_is_active: bool = True,
+    on_engines_changed: Callable[[Sequence[str]], None] | None = None,
+) -> None:
     names0, enabled0, note0 = engine_choices(root)
 
     with gr.Tab("🔊 VOICEVOX") as voice_tab:
@@ -395,7 +404,14 @@ def build_voice_tab(root: Path, states: StatesGetter, _demo: gr.Blocks) -> None:
             )
 
         def on_save(selected: list[str] | None):
-            message = save_enabled(root, selected)
+            message = save_enabled(root, selected, config_is_active=config_is_active)
+            if message.startswith("✅") and config_is_active and on_engines_changed is not None:
+                try:
+                    urls = parse_voicevox_urls(expand_engine_spec(None, root, DEFAULT_BASE_URL))
+                except EngineConfigError as exc:
+                    message += f"\n\n⚠️ 保存後の ENGINE 設定を読み込めません: {exc}"
+                else:
+                    on_engines_changed(urls)
             return message, on_refresh()[0]
 
         def on_open(recent_value: Any):

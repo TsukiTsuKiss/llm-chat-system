@@ -32,7 +32,7 @@ try:
 except ImportError:  # Windows 以外は保存のみ
     winsound = None  # type: ignore[assignment]
 
-from studio.voice_engines import engine_names_by_url, prefer_ipv4
+from studio.voice_engines import EngineConfigError, engine_names_by_url, expand_engine_spec, prefer_ipv4
 from studio.voice_stats import engine_seconds_per_char
 from studio.voice_timeline import TimelineRecorder
 
@@ -612,6 +612,16 @@ class EngineMonitor:
             self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
+    def update_urls(self, urls: Sequence[str]) -> None:
+        normalized = list(dict.fromkeys(urls))
+        with self._lock:
+            busy = {url: count for url, count in self._busy.items() if count}
+            alive = self._alive
+            self.urls = normalized
+            tracked = set(normalized) | set(busy)
+            self._alive = {url: alive.get(url, False) for url in tracked}
+            self._busy = {url: busy.get(url, 0) for url in tracked}
+
     def _run(self) -> None:
         while True:
             self.probe_once()
@@ -668,6 +678,11 @@ def engine_monitor(urls: Sequence[str]) -> EngineMonitor:
         if key not in _monitors:
             _monitors[key] = EngineMonitor(key)
         return _monitors[key]
+
+
+def register_engine_monitor(urls: Sequence[str], monitor: EngineMonitor) -> None:
+    with _monitors_lock:
+        _monitors[tuple(urls)] = monitor
 
 
 @dataclass(frozen=True)
@@ -862,6 +877,7 @@ class VoiceReader:
         roles: dict[str, dict[str, Any]] | None = None,
         on_progress: Callable[[VoiceProgress], None] | None = None,
         on_segment: Callable[[AudioSegment], None] | None = None,
+        reload_enabled_engines: bool = False,
     ) -> None:
         self._root = root
         self._engine_names = engine_names_by_url(root)
@@ -875,6 +891,11 @@ class VoiceReader:
         self._monitor = monitor
         self._removed: set[str] = set(standby) - set(urls)
         self._engine_lock = threading.Lock()
+        self._active_engine_urls = set(urls)
+        self._allowed_engine_urls = set(urls) | set(standby)
+        self._reload_enabled_engines = reload_enabled_engines
+        self._configured_engine_urls = tuple(dict.fromkeys([*urls, *standby]))
+        self._engine_config_error: str | None = None
         self._player = None if winsound is not None else _find_player()
         self._play = play and (winsound is not None or self._player is not None)
         if play and not self._play:
@@ -920,6 +941,59 @@ class VoiceReader:
         self._count = 0
         self._turn = None
         self.timeline.begin(self._out_dir, session_id)
+
+    def update_engine_urls(
+        self,
+        urls: Sequence[str],
+        *,
+        standby: Sequence[str] = (),
+        monitor: EngineMonitor | None = None,
+    ) -> None:
+        active = list(dict.fromkeys(urls))
+        waiting = list(dict.fromkeys(standby))
+        all_urls = list(dict.fromkeys([*active, *waiting]))
+        rates = engine_seconds_per_char(self._root, all_urls, self._engine_names)
+        pool = EnginePool(active, rates)
+        with self._engine_lock:
+            self._engine_pool = pool
+            self._active_engine_urls = set(active)
+            self._allowed_engine_urls = set(all_urls)
+            self._alive_engines = len(active)
+            self._removed = set(waiting) - set(active)
+            self._monitor = monitor
+            self._failed = not bool(active)
+            workers_needed = len(active) + len(self._removed)
+            while len(self._engine_workers) < workers_needed:
+                worker = threading.Thread(target=self._engine_loop, daemon=True)
+                self._engine_workers.append(worker)
+                self._workers.append(worker)
+                worker.start()
+
+    def _refresh_enabled_engines(self) -> None:
+        if not self._reload_enabled_engines:
+            return
+        try:
+            configured = parse_voicevox_urls(
+                expand_engine_spec(None, self._root, DEFAULT_BASE_URL)
+            )
+        except EngineConfigError as exc:
+            message = str(exc)
+            if message != self._engine_config_error:
+                print(f"[voice] ENGINE 設定を再読み込みできません。現在の設定を維持します: {exc}", file=sys.stderr)
+                self._engine_config_error = message
+            return
+        self._engine_config_error = None
+        if tuple(configured) == self._configured_engine_urls:
+            return
+
+        active = [url for url in configured if engine_available(url)]
+        standby = [url for url in configured if url not in active]
+        monitor = engine_monitor(configured)
+        monitor.start()
+        self._configured_engine_urls = tuple(configured)
+        self.update_engine_urls(active, standby=standby, monitor=monitor)
+        if not active:
+            print("[voice] 有効な VOICEVOX ENGINE に接続できないため、読み上げを停止します", file=sys.stderr)
 
     def mark_turn_end(self) -> None:
         self.timeline.add("turn_end", **({"turn": self._turn} if self._turn is not None else {}))
@@ -1180,6 +1254,9 @@ class VoiceReader:
     def _synthesize_chunk(self, chunk: str, entry: dict[str, Any], file: str = "") -> bytes | None:
         """空いている ENGINE で合成する。None は飛ばした文、または全 ENGINE 停止（_failed）。"""
         while not self._failed:
+            self._refresh_enabled_engines()
+            if self._failed:
+                return None
             self._revive_engines()
             try:
                 lease = self._engine_pool.lease(timeout=1, chars=len(chunk))
@@ -1212,11 +1289,13 @@ class VoiceReader:
                         return None
                     self._log_synth(began, url, file, len(chunk), failed=True)
                     self._set_busy(url, False)
-                    if self._monitor is not None:
-                        self._monitor.mark_off(url)
                     with self._engine_lock:
-                        self._alive_engines -= 1
-                        self._removed.add(url)
+                        if url in self._allowed_engine_urls and self._monitor is not None:
+                            self._monitor.mark_off(url)
+                        if url in self._active_engine_urls:
+                            self._active_engine_urls.remove(url)
+                            self._alive_engines -= 1
+                            self._removed.add(url)
                         remaining = self._alive_engines
                     if remaining == 0:
                         self._failed = True
@@ -1255,6 +1334,9 @@ class VoiceReader:
         with self._engine_lock:
             for url in [u for u in self._removed if self._monitor.is_alive(u)]:
                 self._removed.discard(url)
+                if url not in self._allowed_engine_urls:
+                    continue
+                self._active_engine_urls.add(url)
                 self._alive_engines += 1
                 self._engine_pool.add(url)
 

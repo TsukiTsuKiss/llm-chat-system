@@ -78,7 +78,8 @@ def test_engine_overview_shows_state_device_and_escapes_pipes(tmp_path, monkeypa
 def test_save_enabled_messages(tmp_path):
     assert voice_ui.save_enabled(tmp_path, ["a"]).startswith("❌")
     write_engines(tmp_path, [{"name": "a", "url": "http://a:1"}])
-    assert voice_ui.save_enabled(tmp_path, []).startswith("✅")
+    assert "次に始まる合成から" in voice_ui.save_enabled(tmp_path, [])
+    assert "--voicevox-url" in voice_ui.save_enabled(tmp_path, [], config_is_active=False)
     assert load_engines(tmp_path)[0].enabled is False
 
 

@@ -1843,6 +1843,36 @@ def test_timeline_divides_playback_bars_without_changing_playback():
             browser.close()
 
 
+def test_live_timeline_omits_unused_engine_lanes():
+    from playwright.sync_api import sync_playwright
+    from studio.voice_timeline import _render_page
+
+    events = [
+        {"kind": "step_start", "t": 0, "talent_id": "a", "turn": 1},
+        {"kind": "synth_start", "t": 0.1, "engine": "http://active.test:50021", "file": "01_a.wav"},
+        {"kind": "play_start", "t": 0.2, "file": "01_a.wav", "duration": 1},
+    ]
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium がインストールされていません")
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.set_content(_render_page({
+                "live": True,
+                "play_lane": True,
+                "engines": ["http://active.test:50021", "http://disabled.test:50021"],
+                "events": events,
+                "names": {"a": "話者"},
+            }))
+            labels = page.evaluate("model.lanes.map(lane => lane.label)")
+            assert any("active.test" in label for label in labels)
+            assert not any("disabled.test" in label for label in labels)
+            assert labels[-1] == "ブラウザ再生"
+        finally:
+            browser.close()
+
+
 def test_shared_replay_navigation_in_browser_and_terminal(tmp_path: Path):
     from playwright.sync_api import sync_playwright
     from studio.terminal_replay import ReplayPlan, ReplayPlay
@@ -2803,6 +2833,51 @@ def test_web_session_voice_pushes_utterance_to_relay(studio_root: Path, monkeypa
 
     assert isinstance(path, voice.AudioSegment)
     assert path.path.parent.name == session.engine.state.logger.session_id
+
+
+def test_web_session_reloads_configured_engines_after_settings_change(tmp_path: Path, monkeypatch):
+    from studio import web_ui
+    from studio.web_ui import WebSession
+
+    config = tmp_path / "voicevox_engines.json"
+    config.write_text(json.dumps({
+        "engines": [
+            {"name": "old", "url": "http://old:50021", "enabled": False},
+            {"name": "new", "url": "http://new:50021", "enabled": True},
+        ],
+    }), encoding="utf-8")
+    monkeypatch.setattr(web_ui, "load_voice_mapping", lambda *_args: {"talent": {"speaker": 1}})
+    monkeypatch.setattr(web_ui, "engine_available", lambda _url: True)
+
+    class Monitor:
+        def start(self):
+            pass
+
+    monitor = Monitor()
+    monkeypatch.setattr(web_ui, "engine_monitor", lambda _urls: monitor)
+
+    class Reader:
+        def __init__(self):
+            self.updated = None
+
+        def update_engine_urls(self, urls, *, standby, monitor):
+            self.updated = (urls, standby, monitor)
+
+    reader = Reader()
+    session = WebSession(
+        root=tmp_path,
+        org_id="test",
+        voicevox_url="http://old:50021",
+        voicevox_url_from_config=True,
+        voice_engine_configured=("http://old:50021",),
+        voice=reader,
+    )
+
+    session.configure_voice(True)
+
+    assert session.voicevox_url == "http://new:50021"
+    assert reader.updated == (["http://new:50021"], [], monitor)
+    assert session.voice_engine_configured == ("http://new:50021",)
 
 
 def test_web_session_voice_without_mapping_adds_note(studio_root: Path):

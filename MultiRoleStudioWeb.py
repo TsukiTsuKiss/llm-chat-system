@@ -51,7 +51,7 @@ from studio.web_ui import (
     workflow_dropdown_for_org,
     workflow_unavailable_note,
 )
-from studio.voice import DEFAULT_BASE_URL, engine_monitor, parse_voicevox_urls
+from studio.voice import DEFAULT_BASE_URL, engine_monitor, parse_voicevox_urls, register_engine_monitor
 from studio.voice_engines import EngineConfigError, expand_engine_spec
 from web_input_utils import (
     stream_default_from_config,
@@ -419,6 +419,7 @@ def build_ui(
     cli_org: str | None = None,
     cli_workflow: str | None = None,
     voicevox_url: str = DEFAULT_BASE_URL,
+    voicevox_url_from_config: bool = False,
     mapping_profile: str | None = None,
 ) -> gr.Blocks:
     orgs = list_organizations(root)
@@ -444,8 +445,17 @@ def build_ui(
     led_monitor = engine_monitor(parse_voicevox_urls(voicevox_url))
     led_monitor.start()
 
+    def update_engine_monitor(urls):
+        led_monitor.update_urls(urls)
+        register_engine_monitor(urls, led_monitor)
+
     with gr.Blocks(title=f"MultiRoleStudio Web {VERSION}", fill_height=True, analytics_enabled=False) as demo:
-        session_state = gr.State(WebSession(root=root, voicevox_url=voicevox_url, mapping_profile=mapping_profile))
+        session_state = gr.State(WebSession(
+            root=root,
+            voicevox_url=voicevox_url,
+            voicevox_url_from_config=voicevox_url_from_config,
+            mapping_profile=mapping_profile,
+        ))
         valid_wf_state = gr.State(default_wf)
         pending_wf_hint_state = gr.State("")
 
@@ -606,7 +616,13 @@ def build_ui(
             )
 
             build_benchmark_tab(root, demo)
-            build_voice_tab(root, led_monitor.states, demo)
+            build_voice_tab(
+                root,
+                led_monitor.states,
+                demo,
+                config_is_active=voicevox_url_from_config,
+                on_engines_changed=update_engine_monitor if voicevox_url_from_config else None,
+            )
 
         def on_org_change(
             org_id: str,
@@ -1101,6 +1117,7 @@ def main() -> None:
         cli_org=args.org,
         cli_workflow=args.workflow,
         voicevox_url=voicevox_url,
+        voicevox_url_from_config=args.voicevox_url is None,
         mapping_profile=args.mapping,
     )
     if args.host and args.host not in {"127.0.0.1", "localhost"}:

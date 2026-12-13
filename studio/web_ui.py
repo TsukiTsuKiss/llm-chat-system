@@ -46,6 +46,7 @@ from studio.voice import (
 )
 from studio.voice_regen import missing_audio_files, regenerate_audio
 from studio.voice_timeline import live_iframe_html, replay_iframe_html
+from studio.voice_engines import EngineConfigError, expand_engine_spec
 from web_input_utils import normalize_uploaded_files
 
 DIRECT_WORKFLOW_LABEL = "直接送信（全ロール）"
@@ -451,6 +452,8 @@ class WebSession:
     pending: PendingInteraction | None = None
     renderer: ChatEventRenderer = field(default_factory=ChatEventRenderer)
     voicevox_url: str = DEFAULT_BASE_URL
+    voicevox_url_from_config: bool = False
+    voice_engine_configured: tuple[str, ...] | None = None
     mapping_profile: str | None = None
     # スレッドを持つため gr.State の deepcopy 後に遅延生成する
     voice: VoiceReader | None = None
@@ -486,48 +489,65 @@ class WebSession:
             relay.clear()
 
     def configure_voice(self, enabled: bool) -> str:
-        """読み上げを有効化。できないときは理由を返す（一部の ENGINE を外したときは通知を返して有効のまま）。"""
+        """読み上げを有効化し、設定ファイル由来の ENGINE は保存後に更新する。"""
         self.voice_enabled = False
         if not enabled:
             return ""
+        if self.voicevox_url_from_config:
+            try:
+                self.voicevox_url = expand_engine_spec(None, self.root, DEFAULT_BASE_URL)
+            except EngineConfigError as exc:
+                return f"VOICEVOX ENGINE 設定を読み込めません: {exc}"
+
         note = ""
-        if self.voice is None:
+        configured = parse_voicevox_urls(self.voicevox_url)
+        reload_engines = self.voice is None or (
+            self.voicevox_url_from_config and tuple(configured) != self.voice_engine_configured
+        )
+        if reload_engines:
             mapping = load_voice_mapping(self.root, self.org_id)
             if not mapping:
                 return f"組織 {self.org_id} に声のある人材（人材の voice か voice_mapping.json）がいないため読み上げません"
-            configured = parse_voicevox_urls(self.voicevox_url)
             urls = [url for url in configured if engine_available(url)]
             if not urls:
                 return f"VOICEVOX ({self.voicevox_url}) に接続できないため読み上げません"
             skipped = [url for url in configured if url not in urls]
             if skipped:
                 note = f"接続できない VOICEVOX を外しました: {', '.join(skipped)}"
-            relay = AudioRelay()
+            monitor = engine_monitor(configured)
+            monitor.start()
 
-            def push_segment(segment: AudioSegment) -> None:
-                relay.push(segment, voice.tags.get(segment.path))
+            if self.voice is None:
+                relay = AudioRelay()
 
-            def finish_utterance(path: Path) -> None:
-                voice.tags.pop(path, None)
+                def push_segment(segment: AudioSegment) -> None:
+                    relay.push(segment, voice.tags.get(segment.path))
 
-            voice = VoiceReader(
-                self.root,
-                mapping,
-                base_url=urls,
-                play=False,
-                dictionary=load_voice_dictionary(self.root, self.org_id),
-                roles=load_voice_roles(self.root, self.org_id),
-                on_utterance=finish_utterance,
-                on_segment=push_segment,
-                monitor=engine_monitor(configured),
-                standby=skipped,
-            )
-            state = self.engine.state if self.engine is not None else None
-            self.voice = voice
-            self.relay = relay
-            relay.timeline = voice.timeline
-            if state is not None and state.logger is not None:
-                self.voice.begin_session(state.logger.session_id)
+                def finish_utterance(path: Path) -> None:
+                    voice.tags.pop(path, None)
+
+                voice = VoiceReader(
+                    self.root,
+                    mapping,
+                    base_url=urls,
+                    play=False,
+                    dictionary=load_voice_dictionary(self.root, self.org_id),
+                    roles=load_voice_roles(self.root, self.org_id),
+                    on_utterance=finish_utterance,
+                    on_segment=push_segment,
+                    monitor=monitor,
+                    standby=skipped,
+                    reload_enabled_engines=self.voicevox_url_from_config,
+                )
+                state = self.engine.state if self.engine is not None else None
+                self.voice = voice
+                self.relay = relay
+                relay.timeline = voice.timeline
+                if state is not None and state.logger is not None:
+                    self.voice.begin_session(state.logger.session_id)
+            else:
+                self.voice.update_engine_urls(urls, standby=skipped, monitor=monitor)
+            self.voice_engine_configured = tuple(configured)
         self.voice_enabled = self.director_voice_override is not False
         silent = silent_talents_note(self.root, self.org_id)
         if silent:

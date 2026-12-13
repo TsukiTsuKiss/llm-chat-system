@@ -198,7 +198,6 @@ function buildModel(events) {
     .sort((a, b) => a.t - b.t);
 
   const engines = [];
-  for (const url of (DATA.engines || [])) if (url && !engines.includes(url)) engines.push(url);
   const synth = [];
   const finished = new Set();
   const synthKey = (e) => e.job === undefined ? `${e.engine}@${e.t}` : `job:${e.job}`;

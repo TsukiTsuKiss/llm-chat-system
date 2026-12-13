@@ -118,8 +118,15 @@ def test_org_change_handles_workflow_from_previous_choices(studio_root: Path, mo
             return []
 
     monkeypatch.setattr(web, "engine_monitor", lambda _urls: Monitor())
-    demo = web.build_ui(studio_root, cli_org="solo")
+    demo = web.build_ui(studio_root, cli_org="solo", voicevox_url_from_config=True)
     try:
+        initial_session = next(
+            block.value
+            for block in demo.blocks.values()
+            if isinstance(getattr(block, "value", None), WebSession)
+        )
+        assert initial_session.voicevox_url_from_config is True
+
         callback = next(fn for fn in demo.fns.values() if fn.name == "on_org_change" and len(fn.inputs) == 2)
         state = SessionState(demo)
         result = asyncio.run(demo.process_api(callback, ["solo", "meeting"], state=state))
@@ -733,12 +740,16 @@ def test_session_regeneration_shows_live_timeline(studio_root: Path, monkeypatch
         def states(self): return []
 
     monkeypatch.setattr(web, "engine_monitor", lambda _urls: Monitor())
-    monkeypatch.setattr(voice, "engine_available", lambda _url: True)
+    monkeypatch.setattr(voice, "engine_available", lambda url: url == "http://voice.test:50021")
     monkeypatch.setattr(voice, "synthesize", synthesize)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    demo = web.build_ui(studio_root, cli_org="solo", voicevox_url="http://voice.test:50021")
+    demo = web.build_ui(
+        studio_root,
+        cli_org="solo",
+        voicevox_url="http://voice.test:50021,http://disabled.test:50021",
+    )
     try:
         demo.launch(server_name="127.0.0.1", server_port=port, prevent_thread_lock=True, quiet=True,
                     css=web.STUDIO_WEB_CSS, head=web.STUDIO_HEAD, allowed_paths=[str(session_dir / "audio")])
