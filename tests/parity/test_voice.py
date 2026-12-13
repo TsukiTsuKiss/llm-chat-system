@@ -1774,6 +1774,32 @@ def test_live_segment_completion_and_replay_reading_progress():
             browser.close()
 
 
+def test_playback_model_shifts_later_recorded_segments_after_missing_audio():
+    from studio.voice_timeline import playback_model
+
+    events = [
+        {"kind": "utterance", "t": 2, "file": "01_missing.wav", "duration": 10},
+        {"kind": "utterance", "t": 3, "file": "02_recorded.wav", "duration": 6},
+        {"kind": "play_start", "t": 3, "file": "02_recorded.wav", "offset": 0, "duration": 2},
+        {"kind": "play_stop", "t": 5, "file": "02_recorded.wav"},
+        {"kind": "play_start", "t": 5.5, "file": "02_recorded.wav", "offset": 2, "duration": 4},
+        {"kind": "play_stop", "t": 9.5, "file": "02_recorded.wav"},
+        {"kind": "utterance", "t": 11, "file": "03_later.wav", "duration": 2},
+        {"kind": "play_start", "t": 11, "file": "03_later.wav", "duration": 2},
+        {"kind": "play_stop", "t": 13, "file": "03_later.wav"},
+        {"kind": "speaker_play", "t": 14, "end": 15, "file": "04_unmapped.wav"},
+    ]
+
+    plays = playback_model(events)["plays"]
+    assert [(play["file"], play["start"], play["end"]) for play in plays] == [
+        ("01_missing.wav", 2, 12),
+        ("02_recorded.wav", 12.3, 14.3),
+        ("02_recorded.wav", 14.8, 18.8),
+        ("03_later.wav", 20.3, 22.3),
+        ("04_unmapped.wav", 23.3, 24.3),
+    ]
+
+
 def test_timeline_divides_playback_bars_without_changing_playback():
     from playwright.sync_api import sync_playwright
     from studio.voice_timeline import _render_page, playback_model

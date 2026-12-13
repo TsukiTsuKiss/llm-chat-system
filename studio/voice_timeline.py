@@ -214,19 +214,36 @@ def playback_model(events: list[dict[str, Any]], *, include_unrecorded: bool = T
         play.pop("_stopped", None)
         play.pop("_segment", None)
     if include_unrecorded:
-        played: dict[str, float] = {}
+        recorded: dict[str, list[dict[str, Any]]] = {}
         for play in plays:
-            played[play["file"]] = max(played.get(play["file"], 0.0), play["end"])
+            recorded.setdefault(play["file"], []).append(play)
+        ordered_utterances = dict(utterances)
+        for filename, segments in recorded.items():
+            if filename not in ordered_utterances:
+                ordered_utterances[filename] = {"t": min(play["start"] for play in segments)}
+        scheduled: list[dict[str, Any]] = []
         cursor = 0.0
-        for filename, utterance in sorted(utterances.items(), key=lambda item: _play_number(item[1].get("t"))):
-            if filename in played:
-                cursor = max(cursor, played[filename])
+        shift = 0.0
+        for filename, utterance in sorted(ordered_utterances.items(), key=lambda item: _play_number(item[1].get("t"))):
+            segments = recorded.pop(filename, [])
+            if segments:
+                segments.sort(key=lambda play: play["start"])
+                first_start = segments[0]["start"] + shift
+                if first_start < cursor:
+                    shift += cursor - first_start
+                for play in segments:
+                    shifted = {**play, "start": play["start"] + shift, "end": play["end"] + shift}
+                    scheduled.append(shifted)
+                    cursor = max(cursor, shifted["end"])
             else:
                 duration = _play_number(utterance.get("duration"))
                 if duration > 0:
-                    start = max(cursor, _play_number(utterance.get("t")))
-                    plays.append({"start": start, "end": start + duration, "file": filename, "offset": 0.0})
+                    start = max(cursor, _play_number(utterance.get("t")) + shift)
+                    scheduled.append({"start": start, "end": start + duration, "file": filename, "offset": 0.0})
                     cursor = start + duration + _USER_PLAY_GAP
+        for segments in recorded.values():
+            scheduled.extend(segments)
+        plays = scheduled
     plays.sort(key=lambda play: play["start"])
     starts: dict[str, float] = {}
     silence_skips: list[list[float]] = []
