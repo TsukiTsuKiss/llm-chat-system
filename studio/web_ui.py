@@ -18,6 +18,7 @@ from studio.assistants import MockAssistant
 from studio.bindings import DIRECT_SLOT
 from studio.display import format_session_end_lines, format_step_metrics_line, SPEAKER_EMOJIS
 from studio.engine import EngineEvent, SessionEngine
+from studio.image_input import IMAGE_SUFFIXES, ImageInputError, describe_images
 from studio.loader import (
     SessionContext,
     available_workflows_for_org,
@@ -1032,11 +1033,18 @@ def handle_chat_submit(
     upload_limits: dict[str, int] | None = None,
     web_search: bool = False,
     voice: bool = False,
+    image_observer: str | None = None,
 ) -> Generator[UIUpdate, None, None] | UIUpdate:
     text = (user_text or "").strip()
     limits = upload_limits or {}
+    paths = gradio_file_paths(files)
+    images = [path for path in paths if path.suffix.lower() in IMAGE_SUFFIXES]
 
     if session.pending is not None:
+        if images:
+            yield (session.renderer.copy_messages(), "画像は会議の回答待ち中には添付できません。次のメッセージで送信してください。",
+                   False, "メッセージを入力…", False)
+            return
         if session.pending.kind == "await_choice":
             yield (
                 session.renderer.copy_messages(),
@@ -1079,9 +1087,13 @@ def handle_chat_submit(
         yield from resume_after_reply(session, reply)
         return
 
+    if images and len(paths) > limits.get("max_files", 5):
+        yield (session.renderer.copy_messages(), "添付ファイル数が上限を超えています。", False, "メッセージを入力…", False)
+        return
+
     try:
         prompt_text, display_text, attachment_context, attachment_names = (
-            resolve_user_input_with_attachments(text, files, limits)
+            resolve_user_input_with_attachments(text, [str(path) for path in paths if path not in images], limits)
         )
     except StudioValidationError as exc:
         yield (
@@ -1092,6 +1104,41 @@ def handle_chat_submit(
             False,
         )
         return
+
+    if images:
+        if not image_observer:
+            yield (session.renderer.copy_messages(), "画像の観察役を選んでください。候補がない場合は設定で画像対応モデルを割り当て、ページを再読込してください。", False, "メッセージを入力…", False)
+            return
+        try:
+            if session.engine is not None and session.org_id == org_id and session.workflow_id == (workflow_value or None):
+                ctx = session.engine.ctx
+            else:
+                ctx = session.load_context(org_id, workflow_value)
+        except StudioValidationError as exc:
+            yield (session.renderer.copy_messages(), exc.format_all(), False, "メッセージを入力…", False)
+            return
+        if not prompt_text:
+            prompt_text = FILE_ONLY_DEFAULT
+        yield (session.renderer.copy_messages(), "画像を観察中…", False, "メッセージを入力…", False)
+        try:
+            description = describe_images(ctx, image_observer, images, prompt_text)
+        except ImageInputError as exc:
+            yield (session.renderer.copy_messages(), f"画像を処理できません: {exc}", False, "メッセージを入力…", False)
+            return
+        except Exception as exc:
+            yield (
+                session.renderer.copy_messages(),
+                f"画像の観察に失敗しました（{type(exc).__name__}）。画像入力対応モデルと接続設定を確認してください。",
+                False,
+                "メッセージを入力…",
+                False,
+            )
+            return
+        attachment_names = [path.name for path in paths]
+        observer_name = ctx.talents.get(image_observer, {}).get("name", image_observer)
+        observation = f"【画像の観察結果（{observer_name}）】\n{description}"
+        prompt_text = f"{prompt_text}\n\n{observation}"
+        display_text = f"{text or FILE_ONLY_DEFAULT}\n\n📎 添付: {', '.join(attachment_names)}\n\n{observation}"
 
     if not prompt_text:
         yield (

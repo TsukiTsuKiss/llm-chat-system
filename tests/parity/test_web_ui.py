@@ -154,6 +154,18 @@ def test_org_change_handles_workflow_from_previous_choices(studio_root: Path, mo
         ))
         assert "選び直してください" in result[2]
         assert session.engine is None
+
+        image = studio_root / "sky.png"
+        image.write_bytes(b"image")
+        monkeypatch.setattr("studio.web_ui.describe_images", lambda *_args: "星が見えます。")
+        updates = list(submit.fn(
+            WebSession(root=studio_root), "何ですか？", "solo", "", False, 0.7,
+            False, False, [str(image)], False, False, False, False, "solo_bot",
+        ))
+        assert updates[0][2] == "画像を観察中…"
+        assert "value" not in updates[0][4]
+        assert updates[1][4]["value"] == ""
+        assert any("星が見えます。" in m["content"] for m in updates[-1][0])
     finally:
         demo.close()
 
@@ -510,6 +522,139 @@ def test_web_session_user_context_rag_off(studio_root: Path) -> None:
         and "note.md" in m["content"]
         for m in messages
     )
+
+
+def test_image_observer_sends_image_to_selected_model(studio_root: Path, tmp_path: Path, monkeypatch) -> None:
+    import base64
+    from types import SimpleNamespace
+
+    from PIL import Image
+    from studio.image_input import describe_images
+
+    path = tmp_path / "sky.png"
+    Image.new("RGB", (2, 2), "blue").save(path)
+    ctx = load_session_context("solo", studio_root)
+    ctx.model_mapping["solo_bot"] = {"assistant": "vision", "model": "vision-model"}
+    ctx.assistants["vision"] = {"class": "Vision"}
+    calls = []
+
+    class FakeModel:
+        def invoke(self, messages):
+            calls.append(messages)
+            return SimpleNamespace(content="星が見えます。")
+
+    monkeypatch.setattr("studio.image_input.build_llm", lambda *args: FakeModel())
+    assert describe_images(ctx, "solo_bot", [path], "何ですか？") == "星が見えます。"
+    blocks = calls[0][0].content
+    assert "何ですか？" in blocks[0]["text"]
+    prefix, data = blocks[1]["image_url"]["url"].split(",", 1)
+    assert prefix == "data:image/png;base64"
+    assert base64.b64decode(data) == path.read_bytes()
+
+
+def test_image_submission_shares_description_and_logs_no_image(studio_root: Path, tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "sky.png"
+    path.write_bytes(b"image is supplied to observer")
+    monkeypatch.setattr("studio.web_ui.describe_images", lambda *_args: "星が見えます。")
+    session = WebSession(root=studio_root)
+    updates = list(handle_chat_submit(
+        session, "何ですか？", org_id="solo", workflow_value="", stream=False, temperature=0.7,
+        files=[str(path)], image_observer="solo_bot",
+    ))
+    assert updates[0][1] == "画像を観察中…"
+    assert any("星が見えます。" in message["content"] for message in updates[-1][0])
+    assert session.engine is not None and session.engine.state is not None
+    assert session.engine.state.logger is not None
+    log = (studio_root / "sessions" / f"{session.engine.state.logger.session_id}.jsonl").read_text(encoding="utf-8")
+    assert "星が見えます。" in log
+    assert "image is supplied to observer" not in log
+    history = session.engine.state.histories.for_talent("solo_bot").get_messages()
+    assert any("星が見えます。" in str(message.content) for message in history)
+
+
+def test_image_description_reaches_all_meeting_participants(studio_root: Path, tmp_path: Path, monkeypatch) -> None:
+    _copy_nokuru_tree(studio_root)
+    path = tmp_path / "sky.png"
+    path.write_bytes(b"image")
+    monkeypatch.setattr("studio.web_ui.describe_images", lambda *_args: "星が見えます。")
+    session = WebSession(root=studio_root)
+    list(handle_chat_submit(
+        session, "何ですか？", org_id="nokuru", workflow_value="", stream=False, temperature=0.7,
+        files=[str(path)], image_observer="hinata",
+    ))
+    assert session.engine is not None and session.engine.state is not None
+    for talent_id in ("hinata", "satsuki", "kaede", "yuki"):
+        history = session.engine.state.histories.for_talent(talent_id).get_messages()
+        assert any("星が見えます。" in str(message.content) for message in history)
+
+
+def test_image_submission_rejects_missing_observer_or_invalid_image(studio_root: Path, tmp_path: Path) -> None:
+    path = tmp_path / "bad.png"
+    path.write_bytes(b"not an image")
+    session = WebSession(root=studio_root)
+    updates = list(handle_chat_submit(
+        session, "質問", org_id="solo", workflow_value="", stream=False, temperature=0.7, files=[str(path)],
+    ))
+    assert "観察役を選んで" in updates[-1][1]
+    assert session.engine is None
+
+    from studio.image_input import ImageInputError, read_image
+    with pytest.raises(ImageInputError, match="画像を読み込めません"):
+        read_image(path)
+
+    updates = list(handle_chat_submit(
+        session, "質問", org_id="solo", workflow_value="", stream=False, temperature=0.7,
+        files=[str(path), str(path)], upload_limits={"max_files": 1}, image_observer="solo_bot",
+    ))
+    assert "上限" in updates[-1][1]
+    assert session.engine is None
+
+
+def test_image_observer_rejects_mock_participant(studio_root: Path, tmp_path: Path) -> None:
+    from studio.image_input import ImageInputError, describe_images
+
+    ctx = load_session_context("solo", studio_root)
+    with pytest.raises(ImageInputError, match="AI 参加者を選んで"):
+        describe_images(ctx, "solo_bot", [tmp_path / "sky.png"], "質問")
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-oss-120b", "openai/gpt-oss-20b"])
+def test_groq_text_only_models_cannot_be_image_observers(studio_root: Path, tmp_path: Path, model: str) -> None:
+    from studio.image_input import ImageInputError, describe_images, image_observer_choices
+
+    ctx = load_session_context("solo", studio_root)
+    ctx.model_mapping["solo_bot"] = {"assistant": "Groq", "model": model}
+    ctx.assistants["Groq"] = {"module": "langchain_groq", "class": "ChatGroq"}
+    assert image_observer_choices(ctx) == []
+    with pytest.raises(ImageInputError, match="画像入力に対応していません"):
+        describe_images(ctx, "solo_bot", [tmp_path / "sky.png"], "質問")
+
+
+def test_groq_image_model_remains_available_as_observer(studio_root: Path) -> None:
+    from studio.image_input import image_observer_choices
+
+    ctx = load_session_context("solo", studio_root)
+    ctx.model_mapping["solo_bot"] = {"assistant": "Groq", "model": "qwen/qwen3.8-27b"}
+    ctx.assistants["Groq"] = {"module": "langchain_groq", "class": "ChatGroq"}
+    assert [value for _, value in image_observer_choices(ctx)] == ["solo_bot"]
+
+
+def test_image_observer_failure_does_not_run_meeting(studio_root: Path, tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "sky.png"
+    path.write_bytes(b"image")
+
+    def fail(*_args):
+        raise RuntimeError("secret image payload")
+
+    monkeypatch.setattr("studio.web_ui.describe_images", fail)
+    session = WebSession(root=studio_root)
+    updates = list(handle_chat_submit(
+        session, "質問", org_id="solo", workflow_value="", stream=False, temperature=0.7,
+        files=[str(path)], image_observer="solo_bot",
+    ))
+    assert "画像の観察に失敗" in updates[-1][1]
+    assert "secret image payload" not in updates[-1][1]
+    assert session.engine is None
 
 
 def test_resume_branch_preserves_user_context_rag(studio_root: Path) -> None:

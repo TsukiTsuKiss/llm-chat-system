@@ -11,7 +11,8 @@ from pathlib import Path
 import gradio as gr
 
 from studio.gradio_template import use_japanese_html_template
-from studio.loader import load_studio_config, workflow_web_search_default
+from studio.image_input import image_observer_choices
+from studio.loader import load_session_context, load_studio_config, workflow_web_search_default
 from studio.validation import StudioValidationError
 from studio.settings_ui import SettingsHandles, build_settings_tab
 from studio.sessions_ui import SessionsHandles, build_sessions_tab
@@ -442,6 +443,14 @@ def build_ui(
     wf_choices, default_wf = workflow_dropdown_for_org(root, default_org or "", initial_wf)
     default_web_search = workflow_web_search_default(root, default_wf)
     upload_limits = upload_limits_from_config(studio_config)
+
+    def observer_choices(org_id: str) -> list[tuple[str, str]]:
+        try:
+            ctx = load_session_context(org_id, root, mapping_profile=mapping_profile)
+        except StudioValidationError:
+            return []
+        return image_observer_choices(ctx)
+
     led_monitor = engine_monitor(parse_voicevox_urls(voicevox_url))
     led_monitor.start()
 
@@ -566,9 +575,15 @@ def build_ui(
                     with gr.Column(scale=1, min_width=260):
                         status_tb = gr.Textbox(label="状態", lines=1, interactive=False)
                         upload_files = gr.File(
-                            label="ファイルを会話に取り込む（テキスト系）",
+                            label="ファイルを会話に取り込む（テキスト / JPEG / PNG）",
                             file_count="multiple",
                             type="filepath",
+                        )
+                        image_observer_dd = gr.Dropdown(
+                            label="画像の観察役（画像入力対応モデルを選択）",
+                            choices=observer_choices(default_org) if default_org else [],
+                            value=None,
+                            info="候補がない場合は設定で画像対応モデルを割り当て、ページを再読込してください。候補の対応状況は要確認。画像は選択モデルに送信され、観察結果はログに、画像は一時キャッシュに保存されます。外部サービスの追加費用は会議の費用集計に含まれません。",
                         )
                         engine_led = gr.HTML(engine_led_html(led_monitor.states()), visible=False)
                         audio_player = gr.Audio(
@@ -663,6 +678,9 @@ def build_ui(
             _, resolved = workflow_dropdown_for_org(root, org_id or "", workflow_value)
             return gr.update(value=workflow_web_search_default(root, resolved))
 
+        def on_observer_org_change(org_id: str) -> dict:
+            return gr.update(choices=observer_choices(org_id), value=None)
+
         def on_new_chat(session: WebSession):
             summary = session.reset_chat()
             status = "新規チャットを開始しました"
@@ -695,6 +713,7 @@ def build_ui(
             voice: bool,
             timing: bool,
             merge: bool,
+            image_observer: str | None = None,
         ):
             try:
                 choices, _ = workflow_dropdown_for_org(root, org_id or "", "")
@@ -732,17 +751,19 @@ def build_ui(
                     upload_limits=upload_limits,
                     web_search=bool(web_search),
                     voice=bool(voice),
+                    image_observer=image_observer,
                 ):
                     yield (
                         messages,
                         session,
                         status,
                         gr.update(visible=show_choice),
-                        _msg_input_update(placeholder, clear=first),
+                        _msg_input_update(placeholder, clear=first and clear_upload),
                         _upload_input_update(clear_upload),
                         last_rag_injection_preview(session),
                     )
-                    first = False
+                    if clear_upload:
+                        first = False
             except StudioValidationError as exc:
                 yield (
                     session.renderer.copy_messages(),
@@ -939,6 +960,7 @@ def build_ui(
             inputs=[org_dd, wf_dd],
             outputs=[wf_dd, talents_md, valid_wf_state, pending_wf_hint_state, wf_note_md, web_search_cb],
         )
+        org_dd.change(on_observer_org_change, inputs=[org_dd], outputs=[image_observer_dd])
         wf_dd.change(
             on_wf_change,
             inputs=[org_dd, wf_dd, valid_wf_state, pending_wf_hint_state],
@@ -959,6 +981,7 @@ def build_ui(
             inputs=[org_dd, wf_dd],
             outputs=[wf_dd, talents_md, valid_wf_state, pending_wf_hint_state, wf_note_md, web_search_cb],
         )
+        demo.load(on_observer_org_change, inputs=[org_dd], outputs=[image_observer_dd])
 
         new_chat_btn.click(
             on_new_chat,
@@ -991,6 +1014,7 @@ def build_ui(
             voice_cb,
             timing_cb,
             merge_cb,
+            image_observer_dd,
         ]
         submit_outputs = [
             chatbot,
