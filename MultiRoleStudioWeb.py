@@ -7,11 +7,14 @@ import argparse
 import logging
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import gradio as gr
+from gradio.processing_utils import save_bytes_to_cache
 
 from studio.gradio_template import use_japanese_html_template
-from studio.image_input import image_observer_choices
+from studio.image_input import IMAGE_SUFFIXES, image_observer_choices
+from studio.local_capture import CaptureCancelled, CaptureError, capture_local_region
 from studio.loader import load_session_context, load_studio_config, workflow_web_search_default
 from studio.validation import StudioValidationError
 from studio.settings_ui import SettingsHandles, build_settings_tab
@@ -55,6 +58,7 @@ from studio.web_ui import (
 from studio.voice import DEFAULT_BASE_URL, engine_monitor, parse_voicevox_urls, register_engine_monitor
 from studio.voice_engines import EngineConfigError, expand_engine_spec
 from web_input_utils import (
+    normalize_uploaded_files,
     stream_default_from_config,
     temperature_default_from_config,
     user_context_default_from_config,
@@ -183,6 +187,41 @@ CHATBOT_MIN_HEIGHT = 200
 CHATBOT_DEFAULT_HEIGHT = "clamp(200px, calc(100dvh - 17rem), 560px)"
 
 DEFAULT_MSG_PLACEHOLDER = "メッセージを入力（Enter: 送信 / Shift+Enter: 改行）"
+
+CAPTURE_JS = r"""
+(files, _marker) => {
+  if (window.__studioCaptureTitle !== undefined) throw new Error('撮影中です。');
+  const marker = 'MRS-CAPTURE-' + crypto.randomUUID().replaceAll('-', '');
+  window.__studioCaptureTitle = document.title;
+  document.title = marker;
+  return [files, marker];
+}
+"""
+
+CAPTURE_DONE_JS = r"""
+() => {
+  if (window.__studioCaptureTitle !== undefined) {
+    document.title = window.__studioCaptureTitle;
+    delete window.__studioCaptureTitle;
+  }
+}
+"""
+
+
+def _local_capture_request_allowed(request: gr.Request | None) -> bool:
+    if request is None or request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
+        return False
+    try:
+        origin = urlsplit(request.headers.get("origin", ""))
+        return (
+            origin.scheme in {"http", "https"}
+            and origin.hostname in {"127.0.0.1", "localhost", "::1"}
+            and origin.netloc == request.headers.get("host", "")
+            and not origin.path and not origin.query and not origin.fragment
+        )
+    except ValueError:
+        return False
+
 
 # Gradio の自動スクロールは使わず（autoscroll=False）、再生中の箱へのスクロールと末尾追従をここで行う。
 # playing は「連番:発言番号[:開始割合:終了割合]」。利用者操作後 8 秒は動かさない。
@@ -422,6 +461,7 @@ def build_ui(
     voicevox_url: str = DEFAULT_BASE_URL,
     voicevox_url_from_config: bool = False,
     mapping_profile: str | None = None,
+    local_screen_capture: bool = False,
 ) -> gr.Blocks:
     orgs = list_organizations(root)
     try:
@@ -578,12 +618,15 @@ def build_ui(
                             label="ファイルを会話に取り込む（テキスト / JPEG / PNG）",
                             file_count="multiple",
                             type="filepath",
+                            elem_id="studio-upload-files",
                         )
+                        capture_btn = gr.Button("画面を撮影", size="sm")
+                        capture_marker = gr.Textbox(visible="hidden")
                         image_observer_dd = gr.Dropdown(
                             label="画像の観察役（画像入力対応モデルを選択）",
                             choices=observer_choices(default_org) if default_org else [],
                             value=None,
-                            info="候補がない場合は設定で画像対応モデルを割り当て、ページを再読込してください。候補の対応状況は要確認。画像は選択モデルに送信され、観察結果はログに、画像は一時キャッシュに保存されます。外部サービスの追加費用は会議の費用集計に含まれません。",
+                            visible=False,
                         )
                         engine_led = gr.HTML(engine_led_html(led_monitor.states()), visible=False)
                         audio_player = gr.Audio(
@@ -961,6 +1004,12 @@ def build_ui(
             outputs=[wf_dd, talents_md, valid_wf_state, pending_wf_hint_state, wf_note_md, web_search_cb],
         )
         org_dd.change(on_observer_org_change, inputs=[org_dd], outputs=[image_observer_dd])
+        upload_files.change(
+            lambda files: gr.update(visible=any(
+                Path(path).suffix.lower() in IMAGE_SUFFIXES for path in normalize_uploaded_files(files)
+            )),
+            inputs=[upload_files], outputs=[image_observer_dd], queue=False, show_progress="hidden",
+        )
         wf_dd.change(
             on_wf_change,
             inputs=[org_dd, wf_dd, valid_wf_state, pending_wf_hint_state],
@@ -1026,6 +1075,25 @@ def build_ui(
             rag_inject_md,
         ]
 
+        def add_capture(files, marker: str, request: gr.Request):
+            if not local_screen_capture or not _local_capture_request_allowed(request):
+                return gr.update(), "画面撮影は同一端末の localhost からのみ利用できます。"
+            try:
+                paths = normalize_uploaded_files(files)
+                if len(paths) >= upload_limits.get("max_files", 5):
+                    raise CaptureError("添付ファイル数が上限に達しています。")
+                with capture_local_region(marker) as data:
+                    path = save_bytes_to_cache(data, "window-capture.png", upload_files.GRADIO_CACHE)
+            except CaptureCancelled as exc:
+                return gr.update(), str(exc)
+            except (ValueError, OSError) as exc:
+                return gr.update(), f"画面を撮影できません: {exc}"
+            return paths + [path], "撮影画像を添付しました。"
+
+        capture_btn.click(
+            add_capture, inputs=[upload_files, capture_marker], outputs=[upload_files, status_tb],
+            js=CAPTURE_JS, queue=False, show_progress="hidden",
+        ).then(None, inputs=None, outputs=None, js=CAPTURE_DONE_JS, queue=False)
         send_btn.click(on_submit, inputs=submit_inputs, outputs=submit_outputs)
         msg_tb.submit(on_submit, inputs=submit_inputs, outputs=submit_outputs)
 
@@ -1127,6 +1195,7 @@ def main() -> None:
     args = parser.parse_args()
 
     root = Path(args.root).resolve()
+    server_host = args.host or os.environ.get("GRADIO_SERVER_NAME") or "127.0.0.1"
 
     try:
         voicevox_url = expand_engine_spec(args.voicevox_url, root, DEFAULT_BASE_URL)
@@ -1143,11 +1212,12 @@ def main() -> None:
         voicevox_url=voicevox_url,
         voicevox_url_from_config=args.voicevox_url is None,
         mapping_profile=args.mapping,
+        local_screen_capture=server_host in {"127.0.0.1", "localhost", "::1"} and not args.share,
     )
     if args.host and args.host not in {"127.0.0.1", "localhost"}:
         print("[WARN] --host で外部から接続できます。認証はありません。信頼できるネットワーク内でのみ使ってください。")
     demo.launch(
-        server_name=args.host,
+        server_name=server_host,
         server_port=args.port,
         share=args.share,
         inbrowser=not args.no_browser,

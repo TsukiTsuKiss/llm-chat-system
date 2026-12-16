@@ -657,6 +657,197 @@ def test_image_observer_failure_does_not_run_meeting(studio_root: Path, tmp_path
     assert session.engine is None
 
 
+def test_capture_hides_selects_attaches_then_restores(monkeypatch) -> None:
+    import io
+    import subprocess
+
+    from PIL import Image
+    from studio import local_capture
+
+    marker = "MRS-CAPTURE-" + "a" * 32
+    title = f"{marker} - Browser"
+    output = io.BytesIO()
+    Image.new("RGB", (4, 3), "red").save(output, "PNG")
+    events = []
+    cancelled = False
+
+    def run(command, **_kwargs):
+        events.append(command[:])
+        if command[:3] == ["wlrctl", "toplevel", "list"]:
+            return subprocess.CompletedProcess(command, 0, f"browser: {title}\n", "")
+        if command[0] == "wlrctl":
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[0] == "slurp":
+            return subprocess.CompletedProcess(
+                command, int(cancelled), "" if cancelled else "-4,5 4x3\n",
+                "selection cancelled\n" if cancelled else "",
+            )
+        assert command == ["grim", "-g", "-4,5 4x3", "-"]
+        return subprocess.CompletedProcess(command, 0, output.getvalue(), b"")
+
+    monkeypatch.setattr(local_capture.subprocess, "run", run)
+    with local_capture.capture_local_region(marker) as data:
+        assert data == output.getvalue()
+        events.append(["attach"])
+    actions = [item[2] if item[0] == "wlrctl" else item[0] for item in events]
+    assert actions == ["list", "find", "minimize", "find", "slurp", "grim", "attach", "focus", "find"]
+
+    events.clear()
+    cancelled = True
+    with pytest.raises(local_capture.CaptureCancelled):
+        with local_capture.capture_local_region(marker):
+            pytest.fail("キャンセル後に添付しない")
+    assert [item[2] if item[0] == "wlrctl" else item[0] for item in events][-3:] == ["slurp", "focus", "find"]
+
+    events.clear()
+    cancelled = False
+    with pytest.raises(OSError, match="cache"):
+        with local_capture.capture_local_region(marker):
+            raise OSError("cache")
+    assert [item[2] if item[0] == "wlrctl" else item[0] for item in events][-2:] == ["focus", "find"]
+
+
+def test_capture_rejects_nonlocal_requests() -> None:
+    from types import SimpleNamespace
+    import MultiRoleStudioWeb as web
+
+    def request(client, origin, host):
+        return SimpleNamespace(client=SimpleNamespace(host=client), headers={"origin": origin, "host": host})
+
+    assert web._local_capture_request_allowed(request("127.0.0.1", "http://127.0.0.1:7862", "127.0.0.1:7862"))
+    assert not web._local_capture_request_allowed(request("192.0.2.1", "http://127.0.0.1:7862", "127.0.0.1:7862"))
+    assert not web._local_capture_request_allowed(request("127.0.0.1", "https://example.com", "127.0.0.1:7862"))
+    assert not web._local_capture_request_allowed(request("127.0.0.1", "", "127.0.0.1:7862"))
+
+
+@pytest.mark.parametrize(
+    ("args", "environment_host", "enabled"),
+    [
+        ([], None, True),
+        (["--host", "0.0.0.0"], None, False),
+        (["--share"], None, False),
+        ([], "0.0.0.0", False),
+    ],
+)
+def test_capture_enabled_only_for_local_server(monkeypatch, args, environment_host, enabled) -> None:
+    import builtins
+    import sys
+    import MultiRoleStudioWeb as web
+
+    calls = {}
+
+    class Demo:
+        app = object()
+
+        def launch(self, **kwargs):
+            calls["server_host"] = kwargs["server_name"]
+
+        def close(self):
+            pass
+
+    def build(*_args, **kwargs):
+        calls["enabled"] = kwargs["local_screen_capture"]
+        return Demo()
+
+    monkeypatch.setattr(sys, "argv", ["MultiRoleStudioWeb.py", *args])
+    if environment_host is None:
+        monkeypatch.delenv("GRADIO_SERVER_NAME", raising=False)
+    else:
+        monkeypatch.setenv("GRADIO_SERVER_NAME", environment_host)
+    monkeypatch.setattr(web, "build_ui", build)
+    monkeypatch.setattr(web, "expand_engine_spec", lambda *_args: "http://127.0.0.1:50021")
+    monkeypatch.setattr(web, "use_japanese_html_template", lambda: None)
+    monkeypatch.setattr(web, "suppress_connection_reset_log", lambda: None)
+    monkeypatch.setattr(web, "mount_timeline_route", lambda *_args: None)
+    monkeypatch.setattr(builtins, "input", lambda: "q")
+    web.main()
+    assert calls["enabled"] is enabled
+    assert calls["server_host"] == (environment_host or ("0.0.0.0" if "--host" in args else "127.0.0.1"))
+
+
+def test_capture_button_adds_image_without_replacing_files(studio_root: Path, monkeypatch) -> None:
+    from contextlib import contextmanager
+    import io
+    import socket
+
+    from PIL import Image
+    from playwright.sync_api import expect, sync_playwright
+    import MultiRoleStudioWeb as web
+
+    class Monitor:
+        def start(self): pass
+        def states(self): return []
+
+    image = io.BytesIO()
+    Image.new("RGB", (4, 3), "red").save(image, "PNG")
+    events = []
+
+    @contextmanager
+    def capture(marker):
+        events.append(("hide", marker))
+        yield image.getvalue()
+        events.append(("restore", marker))
+
+    accepted = False
+
+    def submit(*_args, **_kwargs):
+        yield [], "送信完了" if accepted else "送信できません", False, "", accepted
+
+    monkeypatch.setattr(web, "engine_monitor", lambda _urls: Monitor())
+    monkeypatch.setattr(web, "capture_local_region", capture)
+    monkeypatch.setattr(web, "handle_chat_submit", submit)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    demo = web.build_ui(studio_root, cli_org="solo", local_screen_capture=True)
+    try:
+        demo.launch(server_name="127.0.0.1", server_port=port, prevent_thread_lock=True, quiet=True,
+                    css=web.STUDIO_WEB_CSS, head=web.STUDIO_HEAD)
+        with sync_playwright() as playwright:
+            if not Path(playwright.chromium.executable_path).is_file():
+                pytest.skip("Playwright Chromium がインストールされていません")
+            browser = playwright.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                button = page.get_by_role("button", name="画面を撮影")
+                button.wait_for(timeout=15000)
+                observer = page.get_by_text("画像の観察役（画像入力対応モデルを選択）", exact=True)
+                assert observer.is_hidden()
+                title = page.title()
+                note = studio_root / "note.txt"
+                note.write_text("添付メモ", encoding="utf-8")
+                page.locator('#studio-upload-files input[type="file"]').set_input_files(str(note))
+                page.get_by_text("note.txt").wait_for(timeout=15000)
+                assert observer.is_hidden()
+                button.click()
+                page.locator('#studio-upload-files [aria-label="window-capture.png"]').wait_for(timeout=15000)
+                observer.wait_for(state="visible", timeout=15000)
+                page.wait_for_function("(title) => document.title === title", arg=title, timeout=5000)
+                assert page.locator('#studio-upload-files [aria-label="note.txt"]').is_visible()
+                assert [event[0] for event in events] == ["hide", "restore"]
+                assert events[0][1] == events[1][1]
+                assert events[0][1].startswith("MRS-CAPTURE-")
+                page.locator('#studio-upload-files button[aria-label="クリア"]').click()
+                observer.wait_for(state="hidden", timeout=15000)
+
+                photo = studio_root / "photo.JPG"
+                Image.new("RGB", (4, 3), "red").save(photo, "JPEG")
+                page.locator('#studio-upload-files input[type="file"]').set_input_files([str(note), str(photo)])
+                observer.wait_for(state="visible", timeout=15000)
+                page.get_by_role("button", name="送信", exact=True).click()
+                expect(page.get_by_label("状態")).to_have_value("送信できません", timeout=15000)
+                assert observer.is_visible()
+                accepted = True
+                page.get_by_role("button", name="送信", exact=True).click()
+                observer.wait_for(state="hidden", timeout=15000)
+                assert page.locator('#studio-upload-files [aria-label="photo.JPG"]').count() == 0
+            finally:
+                browser.close()
+    finally:
+        demo.close()
+
+
 def test_resume_branch_preserves_user_context_rag(studio_root: Path) -> None:
     import json
 

@@ -693,11 +693,12 @@ def scene_context(d: Demo, args) -> None:
     page.get_by_label("ウェブ検索").uncheck()
     d.wait(4.0)
 
-    d.caption("ファイル添付: テキストを取り込めます。画像は対応モデルの観察役を選んで送ります", 3.0)
+    d.caption("ファイル添付: テキストを取り込めます。画像を添付すると観察役の選択欄が現れます", 3.0)
     page.locator("input[type='file']").first.set_input_files(str(args.root / "demo_memo.txt"))
     d.wait(2.5)
     send_chat(d, "添付したメモの要点を、一行で教えてください。")
     d.wait(4.0)
+    d.caption("画面を撮影: ウィンドウを隠し、ドラッグした範囲を添付します", 3.0)
     d.caption("", 0.1)
 
 

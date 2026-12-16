@@ -42,22 +42,29 @@ def image_observer_choices(ctx: SessionContext) -> list[tuple[str, str]]:
     return choices
 
 
+def validate_image_bytes(data: bytes, name: str) -> str:
+    try:
+        if len(data) > MAX_IMAGE_BYTES:
+            raise ImageInputError(f"{name}: 画像は10 MB以下にしてください")
+        with Image.open(io.BytesIO(data)) as image:
+            if image.format not in {"JPEG", "PNG"}:
+                raise ImageInputError(f"{name}: JPEG または PNG が必要です")
+            if image.width * image.height > MAX_IMAGE_PIXELS:
+                raise ImageInputError(f"{name}: 画像は2000万画素以下にしてください")
+            mime = "image/jpeg" if image.format == "JPEG" else "image/png"
+            image.verify()
+    except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
+        raise ImageInputError(f"{name}: 画像を読み込めません") from exc
+    return mime
+
+
 def read_image(path: Path) -> tuple[str, bytes]:
     try:
         with path.open("rb") as image_file:
             data = image_file.read(MAX_IMAGE_BYTES + 1)
-        if len(data) > MAX_IMAGE_BYTES:
-            raise ImageInputError(f"{path.name}: 画像は10 MB以下にしてください")
-        with Image.open(io.BytesIO(data)) as image:
-            if image.format not in {"JPEG", "PNG"}:
-                raise ImageInputError(f"{path.name}: JPEG または PNG が必要です")
-            if image.width * image.height > MAX_IMAGE_PIXELS:
-                raise ImageInputError(f"{path.name}: 画像は2000万画素以下にしてください")
-            mime = "image/jpeg" if image.format == "JPEG" else "image/png"
-            image.verify()
-    except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
+    except OSError as exc:
         raise ImageInputError(f"{path.name}: 画像を読み込めません") from exc
-    return mime, data
+    return validate_image_bytes(data, path.name), data
 
 
 def describe_images(ctx: SessionContext, talent_id: str, paths: list[Path], question: str) -> str:
