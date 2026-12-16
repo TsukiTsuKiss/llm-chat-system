@@ -98,6 +98,7 @@ class TimelineRecorder:
         self._out_dir: Path | None = None
         self._session_id: str | None = None
         self._t0 = 0.0
+        self._started_at_wall = 0.0
         self._buffer: list[str] = []
         self._active = False
         self._first_write = True
@@ -117,6 +118,7 @@ class TimelineRecorder:
                 return
             self._session_id = session_id
             self._out_dir = out_dir
+            self._started_at_wall = time.time()
             self._t0 = time.monotonic()
             self._buffer.clear()
             self._active = False
@@ -149,7 +151,12 @@ class TimelineRecorder:
 
     def _flush_locked(self) -> None:
         assert self._out_dir is not None
-        self._out_dir.mkdir(parents=True, exist_ok=True)
+        if self._first_write:
+            self._out_dir.mkdir(parents=True, exist_ok=True)
+            (self._out_dir / "timeline_meta.json").write_text(
+                json.dumps({"session_id": self._session_id, "started_at": self._started_at_wall}),
+                encoding="utf-8",
+            )
         mode = "w" if self._first_write else "a"
         with (self._out_dir / TIMELINE_FILE).open(mode, encoding="utf-8") as handle:
             handle.write("\n".join(self._buffer) + "\n")
@@ -485,11 +492,28 @@ def _include_unvoiced_steps(root: Path, session_id: str, events: list[dict[str, 
 
 
 def _inject_user_replay(
-    root: Path, session_id: str, events: list[dict[str, Any]], warnings: list[str]
+    root: Path,
+    session_id: str,
+    events: list[dict[str, Any]],
+    warnings: list[str],
+    *,
+    include_user: bool = True,
 ) -> list[dict[str, Any]]:
     """セッションログの user_input を、再生用の発言として timeline に差し込む（ライブの記録は変えない）。"""
     from studio.voice import USER_VOICE_ID, _safe_duration
 
+    if not include_user:
+        user_files = {
+            str(event["file"])
+            for event in events
+            if event.get("talent_id") == USER_VOICE_ID and isinstance(event.get("file"), str)
+        }
+        return [
+            event for event in events
+            if event.get("talent_id") != USER_VOICE_ID
+            and event.get("file") not in user_files
+            and not str(event.get("file") or "").endswith(f"_{USER_VOICE_ID}.wav")
+        ]
     if any(e.get("kind") == "utterance_text" and e.get("talent_id") == USER_VOICE_ID for e in events):
         return events
     texts = _user_input_texts(root, session_id)
@@ -740,7 +764,7 @@ def replay_data(root: Path, session_id: str, *, base: str = "", allow_unrecorded
         raise FileNotFoundError(f"{audio_dir / TIMELINE_FILE} がありません（読み上げを有効にしたセッションのみ記録されます）")
     meta = read_session_meta(session_log_path(root, session_id)) or {}
     title = " / ".join(part for part in (meta.get("organization"), meta.get("workflow")) if part)
-    from studio.voice import USER_VOICE_ID, USER_VOICE_LABEL
+    from studio.voice import USER_VOICE_ID, USER_VOICE_LABEL, user_voice_enabled
 
     names = dict(meta.get("talents") or {})
     names.setdefault(USER_VOICE_ID, USER_VOICE_LABEL)
@@ -758,7 +782,9 @@ def replay_data(root: Path, session_id: str, *, base: str = "", allow_unrecorded
             if duration > 0:
                 filled.append({"kind": "utterance", "t": event["t"], "file": event["file"], "duration": duration})
     warnings: list[str] = []
-    replay_events = _inject_user_replay(root, session_id, filled, warnings)
+    org_id = meta.get("organization")
+    include_user = not isinstance(org_id, str) or not org_id or user_voice_enabled(root, org_id)
+    replay_events = _inject_user_replay(root, session_id, filled, warnings, include_user=include_user)
     if any(e.get("kind") == "speaker_play" for e in events):
         warnings.append("スピーカー再生の時刻は再生処理の開始・終了時刻です。")
     if any(e.get("kind") == "speaker_play" and e.get("failed") for e in events):

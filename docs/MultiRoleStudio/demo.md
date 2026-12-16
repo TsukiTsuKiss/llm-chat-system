@@ -140,3 +140,35 @@ python -m pytest tests/parity/test_terminal_ui.py -q
 ```
 
 自動試験は mock 組織の一時ルートと疑似端末を使用し、外部 LLM や音声合成を呼び出さない。
+
+## セッション録画
+
+録画機能は Playwright Chromium と ffmpeg を使います（初回のみ `python -m playwright install chromium`）。
+OS の画面キャプチャや OBS は使わず、ブラウザーのページ映像とセッションの WAV を合成します。
+
+保存済みセッションを録画する場合:
+
+```bash
+python -m studio.export_video --session <セッションID>
+# 無音の待ちを飛ばさず実時間で再生
+python -m studio.export_video --session <セッションID> --mode realtime
+# 不足 WAV を VOICEVOX で補う場合だけ明示する
+python -m studio.export_video --session <セッションID> --regenerate-missing
+```
+
+MP4 は既定で `exports/` に作成されます。別のプロジェクトルートや出力先には `--root` / `--out`、
+画面サイズには `--size 1920x1300`、ラウドネスには `--loudness -16` を指定できます。
+不足音声の再生成は VOICEVOX を呼びますが、LLM は呼びません。
+
+ライブ録画は、Studio Web を起動したまま別の端末で開始します:
+
+```bash
+python -m studio.record_live
+```
+
+専用ブラウザーで Studio Web を操作し、録画終了時にコマンドを実行した端末で Enter を押します。
+既定 URL は `http://127.0.0.1:7862/` です。別ポート・ホストは `--url` で指定します。
+音声トラックには実際に再生された WAV だけを使い、ユーザー入力の音声合成は行いません。
+不足している再生音声がある場合も未加工映像は WebM で残ります。
+保存済みセッションの再生・録画でユーザー入力音声を無効にする場合は、対象組織の
+`voice_mapping.json` に `"user": {"read": false}` を設定します。

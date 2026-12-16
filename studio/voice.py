@@ -227,6 +227,12 @@ def load_voice_mapping(root: Path, org_id: str) -> dict[str, dict[str, Any]]:
     return result
 
 
+def user_voice_enabled(root: Path, org_id: str) -> bool:
+    """Whether replay may synthesize the user's input using the organization mapping."""
+    entry = _read_org_voice_file(root, org_id).get(USER_VOICE_ID)
+    return not isinstance(entry, dict) or entry.get("read") is not False
+
+
 def load_voice_roles(root: Path, org_id: str) -> dict[str, dict[str, float]]:
     """役割（スロット）名 → 話し方（speed / pitch / intonation）。組織の voice_mapping.json の `_roles`。"""
     roles = _read_org_voice_file(root, org_id).get(VOICE_ROLES_KEY)

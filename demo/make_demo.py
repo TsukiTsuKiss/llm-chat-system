@@ -42,6 +42,8 @@ from typing import Any, Callable
 
 from playwright.sync_api import expect
 
+from studio.video_export import AudioClip, compose_mp4, mix_audio_clips
+
 REPO = Path(__file__).resolve().parent.parent
 
 BROADCAST_TALENTS = ["midori", "akari", "souta", "gou", "haruka", "kento", "yuuma"]
@@ -863,10 +865,6 @@ def build_voice_track(root: Path, offset: float, out_wav: Path) -> bool:
     offset は「動画の開始から読み上げセッションの開始まで」の秒数。読み上げが無ければ False。
     """
     import json
-    import wave
-
-    import numpy as np
-
     audio_dirs = sorted(p for p in (root / "sessions" / "audio").glob("*") if (p / "timeline.jsonl").is_file())
     if not audio_dirs:
         return False
@@ -874,70 +872,21 @@ def build_voice_track(root: Path, offset: float, out_wav: Path) -> bool:
         print(f"[demo] 読み上げのセッションが複数あります。最初のものだけを使います: {audio_dirs[0].name}")
     audio_dir = audio_dirs[0]
 
-    clips: list[tuple[float, Path, float, float | None]] = []
+    clips: list[AudioClip] = []
     for line in (audio_dir / "timeline.jsonl").read_text(encoding="utf-8").splitlines():
         event = json.loads(line)
         if event.get("kind") == "play_start" and event.get("file"):
             path = audio_dir / event["file"]
             if path.is_file():
-                clips.append((offset + float(event["t"]), path, float(event.get("offset", 0)), event.get("duration")))
+                clips.append(AudioClip(
+                    offset + float(event["t"]),
+                    path,
+                    float(event.get("offset", 0)),
+                    event.get("duration"),
+                ))
     if not clips:
         return False
-
-    def load(path: Path):
-        with wave.open(str(path)) as reader:
-            data = np.frombuffer(reader.readframes(reader.getnframes()), dtype=np.int16).astype(np.float32) / 32768
-            if reader.getnchannels() > 1:
-                data = data.reshape(-1, reader.getnchannels()).mean(axis=1)
-            return reader.getframerate(), data
-
-    rate = load(clips[0][1])[0]
-    loaded: list[tuple[float, Any]] = []
-    for start, path, audio_offset, duration in clips:
-        clip_rate, data = load(path)
-        begin = max(0, round(audio_offset * clip_rate))
-        end = begin + round(float(duration) * clip_rate) if duration is not None else len(data)
-        data = data[begin:end]
-        if not len(data):
-            continue
-        if clip_rate != rate:
-            positions = np.linspace(0, len(data) - 1, int(len(data) * rate / clip_rate))
-            data = np.interp(positions, np.arange(len(data)), data).astype(np.float32)
-        loaded.append((max(0.0, start), data))
-
-    if not loaded:
-        return False
-    total = int(max(start * rate + len(data) for start, data in loaded)) + rate
-    mix = np.zeros(total, dtype=np.float32)
-    for start, data in loaded:
-        begin = int(start * rate)
-        mix[begin : begin + len(data)] += data
-    pcm = (np.clip(mix, -1.0, 1.0) * 32767).astype(np.int16)
-    with wave.open(str(out_wav), "wb") as writer:
-        writer.setnchannels(1)
-        writer.setsampwidth(2)
-        writer.setframerate(rate)
-        writer.writeframes(pcm.tobytes())
-    return True
-
-
-def compose_mp4(video: Path, voice: Path | None, out: Path, loudness: float = 0.0) -> None:
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        raise RuntimeError("ffmpeg が見つかりません（PATH に通してください）")
-    cmd = [ffmpeg, "-y", "-i", str(video)]
-    if voice:
-        cmd += ["-i", str(voice)]
-    cmd += ["-c:v", "libx264", "-crf", "23", "-preset", "medium", "-pix_fmt", "yuv420p"]
-    if voice:
-        if loudness:
-            # VOICEVOX の原音は小さいので、目標ラウドネス（LUFS）に合わせて上げる
-            cmd += ["-af", f"loudnorm=I={loudness}:TP=-1.5:LRA=11"]
-        cmd += ["-c:a", "aac", "-b:a", "192k"]
-    cmd.append(str(out))
-    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if result.returncode != 0:
-        raise RuntimeError(f"ffmpeg が失敗しました:\n{result.stderr[-800:]}")
+    return mix_audio_clips(clips, out_wav)
 
 
 def main() -> None:

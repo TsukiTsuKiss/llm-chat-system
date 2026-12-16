@@ -1621,6 +1621,42 @@ def test_replay_injects_user_input_before_talent_audio(tmp_path: Path):
     assert second_user["t"] < second_talent["t"]
 
 
+def test_user_read_false_disables_user_audio_in_replay(tmp_path: Path):
+    from studio.voice_regen import missing_audio_files
+    from studio.voice_timeline import replay_data
+
+    org_dir = tmp_path / "organizations" / "org"
+    org_dir.mkdir(parents=True)
+    (org_dir / "voice_mapping.json").write_text(
+        json.dumps({"a": {"speaker": 1}, "user": {"read": False}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "sessions").mkdir()
+    (tmp_path / "sessions" / "u-disabled.jsonl").write_text(
+        json.dumps({"type": "session_meta", "organization": "org"})
+        + "\n"
+        + json.dumps({"type": "user_input", "text": "question"}),
+        encoding="utf-8",
+    )
+    audio_dir = tmp_path / "sessions" / "audio" / "u-disabled"
+    audio_dir.mkdir(parents=True)
+    timeline = [
+        {"kind": "utterance_text", "t": 0.0, "file": "u01_user.wav", "talent_id": "user", "text": "question"},
+        {"kind": "play_start", "t": 0.0, "file": "u01_user.wav"},
+        {"kind": "utterance_text", "t": 1.0, "file": "01_a.wav", "talent_id": "a", "text": "answer"},
+    ]
+    (audio_dir / "timeline.jsonl").write_text(
+        "\n".join(json.dumps(event) for event in timeline),
+        encoding="utf-8",
+    )
+
+    data = replay_data(tmp_path, "u-disabled")
+
+    assert not any(event.get("talent_id") == "user" for event in data["events"])
+    assert "u01_user.wav" not in missing_audio_files(tmp_path, "u-disabled")
+    assert any(event.get("file") == "01_a.wav" for event in data["events"])
+
+
 @pytest.mark.parametrize("recorded_turns", [True, False])
 def test_replay_restores_three_turns_without_overlapping_prior_audio(tmp_path: Path, recorded_turns: bool):
     from studio.voice_timeline import replay_data
