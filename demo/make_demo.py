@@ -343,6 +343,26 @@ def wait_chat_idle(d: Demo, sent_from: int, timeout_s: int = 1800) -> None:
     expect(d.page.get_by_label("状態", exact=True)).to_have_value(IDLE, timeout=timeout_s * 1000)
 
 
+def wait_for_first_reading(d: Demo, sent_from: int, timeout_s: int = 1800) -> float | None:
+    """新しい発言の読み上げ開始時刻を返す。音声がなければ None。"""
+    page = d.page
+    page.wait_for_function(
+        "(n) => document.querySelectorAll('#studio-chatbot .message-row').length > n",
+        arg=sent_from,
+        timeout=30_000,
+    )
+    rows = page.locator("#studio-chatbot .message-row")
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        for index in range(sent_from, rows.count()):
+            if rows.nth(index).evaluate("(row) => row.classList.contains('studio-playing')"):
+                return time.time()
+        if IDLE.search(page.get_by_label("状態", exact=True).input_value()):
+            return None
+        page.wait_for_timeout(50)
+    return None
+
+
 def wait_reading_done(d: Demo, quiet_s: float = 8.0, timeout_s: int = 900) -> None:
     """再生中の発言の枠（.studio-playing）が、発言の間の空きより長く出なくなるまで待つ。"""
     deadline = time.time() + timeout_s
@@ -374,9 +394,17 @@ def scene_chat(d: Demo, args) -> None:
     d.type_text(box, args.topic)
     d.wait(0.8)
     sent_from = chat_message_count(d)
-    d.marks["voice_start"] = time.time()  # 読み上げセッションの開始時刻（--record の声の位置合わせ）
+    is_digest = args.org == DEMO_ORG and args.workflow == DEMO_WORKFLOW
+    if not is_digest:
+        d.marks["voice_start"] = time.time()  # 読み上げセッションの開始時刻（--record の声の位置合わせ）
     page.get_by_role("button", name="送信", exact=True).click()
 
+    if is_digest:
+        d.caption("読み上げ前に、ディレクターが進行表と根拠を確認します", 0.1)
+        if not args.no_voice:
+            voice_start = wait_for_first_reading(d, sent_from)
+            if voice_start is not None:
+                d.marks["voice_start"] = voice_start
     d.caption("各人材が順番に回答します（ストリーミング表示・所要時間・トークン・コスト付き）", 4.0)
     wait_chat_idle(d, sent_from)
     if not args.no_voice:
