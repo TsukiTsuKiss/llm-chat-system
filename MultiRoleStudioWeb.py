@@ -71,6 +71,11 @@ DEFAULT_PORT = int(os.getenv("MULTIROLESTUDIOWEB_PORT", "7862"))
 
 STUDIO_WEB_CSS = """
 .gradio-container footer { display: none !important; }
+html.studio-windows #studio-capture-button,
+html:not(.studio-windows) #studio-paste-button,
+html:not(.studio-windows) #studio-clipboard-message {
+  display: none !important;
+}
 /* 全タブ共通: すべてのボタンを水色で統一（項目名の紫チップと区別） */
 .gradio-container {
   --button-primary-background-fill: #38bdf8;
@@ -295,6 +300,77 @@ SCROLL_TO_PLAYING_JS = """
 STUDIO_HEAD = (
     "<script>\n"
     """
+document.documentElement.classList.toggle(
+  'studio-windows', /^win/i.test(navigator.userAgentData?.platform || navigator.platform)
+);
+
+function studioAttachClipboardImages(images) {
+  const input = document.querySelector('#studio-upload-files input[type="file"]');
+  if (!input) {
+    alert('添付欄の準備ができていません。少し待ってから再度貼り付けてください。');
+    return false;
+  }
+  const files = new DataTransfer();
+  images.forEach((image, index) => {
+    const extension = image.type === 'image/png' ? 'png' : 'jpg';
+    files.items.add(new File([image], `clipboard-${Date.now()}-${index}.${extension}`, {type: image.type}));
+  });
+  input.files = files.files;
+  input.dispatchEvent(new Event('change', {bubbles: true}));
+  return true;
+}
+
+document.addEventListener('paste', (event) => {
+  if (!(event.target instanceof Element) || !event.target.closest('#studio-message')) return;
+  const images = [...(event.clipboardData?.items || [])]
+    .filter((item) => item.kind === 'file' && ['image/png', 'image/jpeg'].includes(item.type))
+    .map((item) => item.getAsFile()).filter(Boolean);
+  if (!images.length) return;
+  studioAttachClipboardImages(images);
+  if (!event.clipboardData.types.includes('text/plain')) event.preventDefault();
+});
+
+document.addEventListener('click', async (event) => {
+  if (!(event.target instanceof Element)) return;
+  const button = event.target.closest('#studio-paste-button');
+  if (!button || button.disabled) return;
+  const status = document.getElementById('studio-clipboard-feedback');
+  const showStatus = (text) => { if (status) status.textContent = text; };
+  if (!navigator.clipboard?.read) {
+    showStatus('この環境ではボタンから読み取れません。メッセージ欄で Ctrl+V を使ってください。');
+    return;
+  }
+  button.disabled = true;
+  showStatus('クリップボードを読み取り中です。ブラウザーの許可表示があれば確認してください。');
+  let timeout;
+  try {
+    const images = await Promise.race([
+      navigator.clipboard.read().then(async (items) => (await Promise.all(items.map((item) => {
+        const type = ['image/png', 'image/jpeg'].find((format) => item.types.includes(format));
+        return type ? item.getType(type) : null;
+      }))).filter(Boolean)),
+      new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new DOMException('Clipboard read timed out', 'TimeoutError')), 30000);
+      }),
+    ]);
+    if (!images.length) {
+      showStatus('クリップボードに JPEG または PNG 画像がありません。');
+    } else if (studioAttachClipboardImages(images)) {
+      showStatus('画像を添付欄に取り込んでいます。');
+    } else {
+      showStatus('添付欄の準備ができていません。少し待ってから再試行してください。');
+    }
+  } catch (error) {
+    console.error('Clipboard image import failed:', error);
+    showStatus(error?.name === 'TimeoutError'
+      ? '読み取りがタイムアウトしました。ブラウザーの許可を確認するか、メッセージ欄で Ctrl+V を使ってください。'
+      : 'クリップボードを読み取れません。ブラウザーの許可を確認するか、メッセージ欄で Ctrl+V を使ってください。');
+  } finally {
+    clearTimeout(timeout);
+    button.disabled = false;
+  }
+}, true);
+
 const MAX_FOLLOW_SCROLL_PX_PER_SECOND = 90;
 window.__studioQueueReadingScroll = (box, target, instant = false) => {
   box.__studioFollowTarget = Math.min(
@@ -609,6 +685,7 @@ def build_ui(
                                 placeholder=DEFAULT_MSG_PLACEHOLDER,
                                 lines=1,
                                 max_lines=6,
+                                elem_id="studio-message",
                             )
                             send_btn = gr.Button("送信", variant="primary")
                             live_timing = gr.HTML("", visible=False, elem_id="studio-live-timing")
@@ -620,7 +697,10 @@ def build_ui(
                             type="filepath",
                             elem_id="studio-upload-files",
                         )
-                        capture_btn = gr.Button("画面を撮影", size="sm")
+                        capture_btn = gr.Button("画面を撮影", size="sm", elem_id="studio-capture-button")
+                        gr.Button("画像を貼り付け", size="sm", elem_id="studio-paste-button")
+                        gr.HTML('<div id="studio-clipboard-feedback" role="status" aria-live="polite"></div>',
+                                elem_id="studio-clipboard-message")
                         capture_marker = gr.Textbox(visible="hidden")
                         image_observer_dd = gr.Dropdown(
                             label="画像の観察役（画像入力対応モデルを選択）",

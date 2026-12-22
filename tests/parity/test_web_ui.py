@@ -768,6 +768,7 @@ def test_capture_enabled_only_for_local_server(monkeypatch, args, environment_ho
 def test_capture_button_adds_image_without_replacing_files(studio_root: Path, monkeypatch) -> None:
     from contextlib import contextmanager
     import io
+    import os
     import socket
 
     from PIL import Image
@@ -804,14 +805,18 @@ def test_capture_button_adds_image_without_replacing_files(studio_root: Path, mo
         demo.launch(server_name="127.0.0.1", server_port=port, prevent_thread_lock=True, quiet=True,
                     css=web.STUDIO_WEB_CSS, head=web.STUDIO_HEAD)
         with sync_playwright() as playwright:
-            if not Path(playwright.chromium.executable_path).is_file():
-                pytest.skip("Playwright Chromium がインストールされていません")
-            browser = playwright.chromium.launch(headless=True)
+            chromium = Path(playwright.chromium.executable_path)
+            edge = Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+            if not chromium.is_file() and not edge.is_file():
+                pytest.skip("Playwright Chromium または Microsoft Edge がインストールされていません")
+            browser = playwright.chromium.launch(headless=True, **({} if chromium.is_file() else {"channel": "msedge"}))
             try:
                 page = browser.new_page()
+                page.add_init_script("Object.defineProperty(navigator, 'userAgentData', {value: {platform: 'Linux'}})")
                 page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
                 button = page.get_by_role("button", name="画面を撮影")
                 button.wait_for(timeout=15000)
+                assert page.get_by_role("button", name="画像を貼り付け").is_hidden()
                 observer = page.get_by_text("画像の観察役（画像入力対応モデルを選択）", exact=True)
                 assert observer.is_hidden()
                 title = page.title()
@@ -842,6 +847,157 @@ def test_capture_button_adds_image_without_replacing_files(studio_root: Path, mo
                 page.get_by_role("button", name="送信", exact=True).click()
                 observer.wait_for(state="hidden", timeout=15000)
                 assert page.locator('#studio-upload-files [aria-label="photo.JPG"]').count() == 0
+            finally:
+                browser.close()
+    finally:
+        demo.close()
+
+
+def test_paste_image_in_message_adds_attachment(studio_root: Path, monkeypatch) -> None:
+    import base64
+    import io
+    import os
+    import socket
+
+    from PIL import Image
+    from playwright.sync_api import expect, sync_playwright
+    import MultiRoleStudioWeb as web
+
+    class Monitor:
+        def start(self): pass
+        def states(self): return []
+
+    monkeypatch.setattr(web, "engine_monitor", lambda _urls: Monitor())
+    image = io.BytesIO()
+    Image.new("RGB", (4, 3), "red").save(image, "PNG")
+    png = base64.b64encode(image.getvalue()).decode("ascii")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    demo = web.build_ui(studio_root, cli_org="solo")
+    try:
+        demo.launch(server_name="127.0.0.1", server_port=port, prevent_thread_lock=True, quiet=True,
+                    css=web.STUDIO_WEB_CSS, head=web.STUDIO_HEAD)
+        with sync_playwright() as playwright:
+            chromium = Path(playwright.chromium.executable_path)
+            edge = Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Microsoft" / "Edge" / "Application" / "msedge.exe"
+            if not chromium.is_file() and not edge.is_file():
+                pytest.skip("Playwright Chromium または Microsoft Edge がインストールされていません")
+            browser = playwright.chromium.launch(headless=True, **({} if chromium.is_file() else {"channel": "msedge"}))
+            try:
+                page = browser.new_page()
+                page.add_init_script("Object.defineProperty(navigator, 'userAgentData', {value: {platform: 'Windows'}})")
+                page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                message = page.get_by_label("メッセージ", exact=True)
+                message.wait_for(timeout=15000)
+                paste_button = page.get_by_role("button", name="画像を貼り付け")
+                expect(paste_button).to_be_visible()
+                assert page.get_by_role("button", name="画面を撮影").is_hidden()
+                note = studio_root / "note.txt"
+                note.write_text("添付メモ", encoding="utf-8")
+                page.locator('#studio-upload-files input[type="file"]').set_input_files(str(note))
+                page.locator('#studio-upload-files [aria-label="note.txt"]').wait_for(timeout=15000)
+                page.wait_for_timeout(1000)
+                observer = page.get_by_text("画像の観察役（画像入力対応モデルを選択）", exact=True)
+                assert observer.is_hidden()
+                paste_image = """(element, png) => {
+                    const data = new DataTransfer();
+                    const bytes = Uint8Array.from(atob(png), c => c.charCodeAt(0));
+                    data.items.add(new File([bytes], 'image.png', {type: 'image/png'}));
+                    const event = new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true});
+                    element.dispatchEvent(event);
+                    return event.defaultPrevented;
+                }"""
+                assert message.evaluate(paste_image, png)
+                page.locator('#studio-upload-files [aria-label^="clipboard-"]').wait_for(timeout=15000)
+                observer.wait_for(state="visible", timeout=15000)
+                assert page.locator('#studio-upload-files [aria-label="note.txt"]').is_visible()
+                assert page.locator('#studio-upload-files [aria-label^="clipboard-"]').count() == 1
+                page.wait_for_timeout(1000)
+                page.evaluate("""png => {
+                    const descriptor = Object.getOwnPropertyDescriptor(ClipboardEvent.prototype, 'clipboardData');
+                    window.__restoreClipboardData = () =>
+                        Object.defineProperty(ClipboardEvent.prototype, 'clipboardData', descriptor);
+                    Object.defineProperty(ClipboardEvent.prototype, 'clipboardData', {
+                        configurable: true,
+                        get() {
+                            const data = new DataTransfer();
+                            const bytes = Uint8Array.from(atob(png), c => c.charCodeAt(0));
+                            data.items.add(new File([bytes], 'image.png', {type: 'image/png'}));
+                            return data;
+                        },
+                    });
+                }""", png)
+                choosers = []
+                page.on("filechooser", lambda chooser: choosers.append(chooser))
+                message.click()
+                page.keyboard.press("Control+V")
+                expect(page.locator('#studio-upload-files [aria-label^="clipboard-"]')).to_have_count(2, timeout=15000)
+                page.evaluate("window.__restoreClipboardData()")
+                assert not choosers
+                page.wait_for_timeout(1000)
+                page.evaluate("""png => {
+                    const bytes = Uint8Array.from(atob(png), c => c.charCodeAt(0));
+                    const image = new Blob([bytes], {type: 'image/png'});
+                    window.clipboardReadCount = 0;
+                    Object.defineProperty(navigator.clipboard, 'read', {
+                        configurable: true,
+                        writable: true,
+                        value: async () => {
+                            window.clipboardReadCount++;
+                            return new Promise(resolve => {
+                                window.completeClipboardRead = () =>
+                                    resolve([{types: ['image/png'], getType: async () => image}]);
+                            });
+                        },
+                    });
+                }""", png)
+                assert page.evaluate("window.clipboardReadCount") == 0
+                paste_button.evaluate("button => button.addEventListener('click', event => event.stopPropagation())")
+                paste_button.click()
+                expect(page.locator("#studio-clipboard-feedback")).to_contain_text("読み取り中")
+                expect(paste_button).to_be_disabled()
+                page.evaluate("window.completeClipboardRead()")
+                expect(page.locator('#studio-upload-files [aria-label^="clipboard-"]')).to_have_count(3, timeout=15000)
+                assert page.evaluate("window.clipboardReadCount") == 1
+                expect(paste_button).to_be_enabled()
+                assert page.locator('#studio-upload-files [aria-label="note.txt"]').is_visible()
+                assert not choosers
+                page.evaluate("""() => {
+                    navigator.clipboard.read = async () => { throw new DOMException('Denied', 'NotAllowedError'); };
+                }""")
+                paste_button.click()
+                expect(page.locator("#studio-clipboard-feedback")).to_contain_text("ブラウザーの許可")
+                page.evaluate("navigator.clipboard.read = async () => []")
+                paste_button.click()
+                expect(page.locator("#studio-clipboard-feedback")).to_contain_text("画像がありません")
+                page.evaluate("""() => {
+                    navigator.clipboard.read = () => new Promise(() => {});
+                    const original = window.setTimeout;
+                    window.setTimeout = (fn, delay, ...args) =>
+                        original(fn, delay === 30000 ? 50 : delay, ...args);
+                }""")
+                paste_button.click()
+                expect(page.locator("#studio-clipboard-feedback")).to_contain_text("タイムアウト")
+                expect(paste_button).to_be_enabled()
+                assert page.locator('#studio-upload-files [aria-label^="clipboard-"]').count() == 3
+                assert not message.evaluate("""element => {
+                    const data = new DataTransfer();
+                    data.setData('text/plain', 'hello');
+                    const event = new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true});
+                    element.dispatchEvent(event);
+                    return event.defaultPrevented;
+                }""")
+                linux_page = browser.new_page()
+                try:
+                    linux_page.add_init_script(
+                        "Object.defineProperty(navigator, 'userAgentData', {value: {platform: 'Linux'}})"
+                    )
+                    linux_page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+                    expect(linux_page.get_by_role("button", name="画面を撮影")).to_be_visible(timeout=15000)
+                    assert linux_page.get_by_role("button", name="画像を貼り付け").is_hidden()
+                finally:
+                    linux_page.close()
             finally:
                 browser.close()
     finally:

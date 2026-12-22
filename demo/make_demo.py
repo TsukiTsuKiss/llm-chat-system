@@ -726,7 +726,8 @@ def scene_context(d: Demo, args) -> None:
     d.wait(2.5)
     send_chat(d, "添付したメモの要点を、一行で教えてください。")
     d.wait(4.0)
-    d.caption("画面を撮影: ウィンドウを隠し、ドラッグした範囲を添付します", 3.0)
+    d.caption("画像はメッセージ欄に貼り付けられます。Windows では画像貼り付けボタンも使えます", 3.0)
+    d.caption("画面を撮影（Wayland）: ウィンドウを隠し、ドラッグした範囲を添付します", 3.0)
     d.caption("", 0.1)
 
 
