@@ -91,6 +91,8 @@
 
 solo のサンプルは Groq の実モデルを指定しています。利用には `GROQ_API_KEY` が必要で、実行時に費用が発生する場合があります。コピー後、利用可能なプロバイダーとモデルに変更できます。API を使わずに試す場合は `solo_bot` を `{"assistant": "mock"}` に変更してください。ウェブ検索を使う場合は、人材の `web_search` を `true` にし、起動時にもウェブ検索を有効にします。
 
+Strata を使う場合は、[Strata 接続例](#strata-接続例)を参照してください。
+
 ```bash
 pip install -r requirements.txt          # .venv13 推奨
 cp organizations/solo/model_mapping.example.json organizations/solo/model_mapping.json
@@ -101,6 +103,34 @@ cp organizations/studio_dev/model_mapping.example.json organizations/studio_dev/
 # cp organizations/trio/model_mapping.providers.example.json organizations/trio/model_mapping.json
 # nokuru も同様に organizations/nokuru/model_mapping.json を編集（hinata/satsuki/kaede ごとに assistant + model）
 ```
+
+#### Strata 接続例
+
+Strata の構築例は [GTX 1070 Ti 2枚での Strata 実験記事](https://zenn.dev/tsukitsukiss/articles/strata-gtx1070ti-local-llm)を参照してください。以下は MultiRoleStudio から OpenAI 互換 API に接続する例です。
+
+1. HTTPS の接続先を用意します。確認した構成では Caddy が `https://192.168.1.41:8443` で HTTPS を受け、Strata の HTTP ポート `8080` に中継します。アプリからの通信はブラウザではなく、MultiRoleStudio を実行するマシンから行われます。接続先は環境に合わせてください。
+2. `ai_assistants_config.json` の `Strata` に OpenAI 互換の `base_url`（上記構成なら `https://192.168.1.41:8443/v1`）と使用するモデル名を設定します。`api_key_env` は `STRATA_API_KEY`、`web_search` は `false` です。
+3. API キーを、MultiRoleStudio 起動プロセスが参照できる環境変数 `STRATA_API_KEY` に設定します。キーの値はリポジトリや公開資料に記載しないでください。
+4. HTTPS 証明書の発行元 CA を **MultiRoleStudio 実行環境**で信頼させます。証明書の名前または IP アドレスも接続先と一致する必要があります。Caddy の `tls internal` を使う場合は、そのルート CA を安全な経路で確認し、実行環境の信頼ストアに登録します。ブラウザで警告を承認しても Python には引き継がれません。ブラウザ側から直接 HTTPS にアクセスする場合は、ブラウザ側でも別途信頼設定が必要です。
+5. Linux でシステム CA バンドルを更新しても Python の証明書検証に失敗する場合は、Web の起動前に次を設定します（パスは環境に応じて変更）。CA バンドルには通常の外部サービスにも必要な CA を含めてください。
+
+   ```bash
+   export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+   ```
+
+6. `organizations/solo/model_mapping.json` の `solo_bot` を次のように変更します。ファイルがない場合は `model_mapping.example.json` から作成できますが、**既存ファイルを上書きしないよう注意**してください。この割当ファイルは Git 管理外です。
+
+   ```json
+   {
+     "solo_bot": {
+       "assistant": "Strata",
+       "model": "qwen3.8-flash-next-iq3_s",
+       "web_search": false
+     }
+   }
+   ```
+
+7. 設定を反映するため Web を再起動し、solo で短い質問を送って回答を確認します。確認済み環境では回答と VOICEVOX による読み上げが動作しました。モデルの単価が `model_costs.csv` に未登録の場合、表示費用は既定単価による概算であり、Strata の実費ではありません。
 
 #### 実行例
 

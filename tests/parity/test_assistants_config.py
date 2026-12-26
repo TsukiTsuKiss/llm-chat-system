@@ -103,6 +103,18 @@ def test_api_key_env_in_config_drives_availability(monkeypatch):
     assert assistant_availability.is_assistant_available("X", cfg) is True
 
 
+def test_strata_config_builds_client_and_disables_web_search(monkeypatch):
+    config = json.loads((REPO_ROOT / "ai_assistants_config.json").read_text(encoding="utf-8"))["Strata"]
+    monkeypatch.setenv("STRATA_API_KEY", "test-key")
+    monkeypatch.setattr(assistants, "_load_client_class", lambda _: FakeOpenAILike)
+    llm = assistants.build_llm(config, config["models"][0], None)
+    assert llm.base_url == "https://192.168.1.41:8443/v1"
+    assert llm.api_key == "test-key"
+    assert llm.model == "qwen3.8-flash-next-iq3_s"
+    assert assistant_availability.is_assistant_available("Strata", config)
+    assert assistants.web_search_tool_for("Strata", config) is None
+
+
 def test_shipped_config_declares_opper_and_sakura_endpoints():
     config = json.loads((REPO_ROOT / "ai_assistants_config.json").read_text(encoding="utf-8"))
     opper = config["Opper"]
