@@ -197,7 +197,7 @@ Windows 以外の「画面を撮影」を押すと Web のウィンドウが隠�
 
 画像は1枚あたり 10 MiB・2000万画素以下です。観察結果はセッションログに保存されます。画像自体はセッションに保存されませんが、Gradio の一時キャッシュに残ります。外部サービスへ送信する場合は追加費用がかかり、観察呼び出しの費用は会議の集計に含まれません。
 
-#### MultiRoleStudioCLI（ターミナル版 v0.3.1）
+#### MultiRoleStudioCLI（ターミナル版 v0.4.0）
 
 従来の `MultiRoleStudio.py` はそのまま残し、画面分割する対話版を別入口として用意しています。
 会話・読み上げ中の文・回答待ち／音声合成／再生の状態・入力欄を表示し、端末のリサイズに追従します。
@@ -726,6 +726,9 @@ python MultiRoleStudio.py --org nokuru --workflow camp_planning --topic "春休�
 ## 🔄 更新履歴
 
 ## 📈 バージョン履歴
+
+### MultiRoleStudioWeb v0.18.0 / MultiRoleStudio v0.9.0 / MultiRoleStudioCLI v0.4.0 (2026-12-27)
+- 🔌 **Strata 対応** - OpenAI 互換 API 接続と、`strata_mcp` によるサーバー側 MCP ウェブ検索に対応
 
 ### MultiRoleStudioWeb v0.17.0 (2026-12-10)
 - 🔊 **読み上げの待ち時間を短縮** - 回答完了後は先頭の音声区切りから再生。ストリーミング ON では回答中に文を先行合成し、確定した本文と一致する音声を再利用する
