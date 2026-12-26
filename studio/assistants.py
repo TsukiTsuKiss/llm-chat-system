@@ -211,10 +211,26 @@ def web_search_tool_for(assistant_name: str, assistant_cfg: dict[str, Any]) -> d
     _ = assistant_name
     if assistant_cfg.get("web_search") is False:
         return None
+    if web_search_extra_body_for(assistant_cfg):
+        return None
     custom = assistant_cfg.get("web_search_tool")
     if isinstance(custom, dict) and custom.get("type"):
         return custom
     return WEB_SEARCH_TOOLS.get(str(assistant_cfg.get("class") or ""))
+
+
+def web_search_extra_body_for(assistant_cfg: dict[str, Any]) -> dict[str, Any] | None:
+    """Return provider request-body options for server-managed web search."""
+    if assistant_cfg.get("web_search") is False:
+        return None
+    body = assistant_cfg.get("web_search_extra_body")
+    return body if isinstance(body, dict) and body else None
+
+
+def supports_web_search(assistant_name: str, assistant_cfg: dict[str, Any]) -> bool:
+    return web_search_extra_body_for(assistant_cfg) is not None or web_search_tool_for(
+        assistant_name, assistant_cfg
+    ) is not None
 
 
 def build_llm(
@@ -251,6 +267,14 @@ def build_llm(
     system_param = assistant_cfg.get("system_param")
     if system_param and system_prompt:
         kwargs[system_param] = system_prompt
+    web_search_extra_body = web_search_extra_body_for(assistant_cfg) if web_search else None
+    if web_search_extra_body is not None:
+        info = fields.get("extra_body")
+        if info is None:
+            raise ValueError(
+                f"{assistant_cfg['class']} は web_search_extra_body に必要な extra_body に対応していません"
+            )
+        kwargs[getattr(info, "alias", None) or "extra_body"] = web_search_extra_body
     # クラスが持つフィールドだけ渡す（プロバイダーごとに引数が違うため）
     for key, value in (client_kwargs or {}).items():
         info = fields.get(key)
@@ -259,10 +283,10 @@ def build_llm(
     llm = cls(**kwargs)
     if web_search:
         tool = web_search_tool_for(assistant_name, assistant_cfg)
-        if tool is None:
-            logger.warning("web_search は %s 未対応のため無視します", assistant_name or assistant_cfg.get("class"))
-        else:
+        if tool is not None:
             llm = llm.bind(tools=[tool])
+        elif web_search_extra_body is None:
+            logger.warning("web_search は %s 未対応のため無視します", assistant_name or assistant_cfg.get("class"))
     return llm
 
 
@@ -316,7 +340,7 @@ def invoke_llm_step(
     temp_fallback_used = False
     notice: str | None = None
     use_web_search = web_search
-    if use_web_search and web_search_tool_for(assistant_name, assistant_cfg) is None:
+    if use_web_search and not supports_web_search(assistant_name, assistant_cfg):
         notice = WEB_SEARCH_SKIP_NOTE
         use_web_search = False
         system_prompt = f"{system_prompt}\n\n{WEB_SEARCH_SKIP_INSTRUCTION}"

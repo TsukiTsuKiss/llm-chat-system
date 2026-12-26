@@ -109,7 +109,7 @@ cp organizations/studio_dev/model_mapping.example.json organizations/studio_dev/
 Strata の構築例は [GTX 1070 Ti 2枚での Strata 実験記事](https://zenn.dev/tsukitsukiss/articles/strata-gtx1070ti-local-llm)を参照してください。以下は MultiRoleStudio から OpenAI 互換 API に接続する例です。
 
 1. HTTPS の接続先を用意します。確認した構成では Caddy が `https://192.168.1.41:8443` で HTTPS を受け、Strata の HTTP ポート `8080` に中継します。アプリからの通信はブラウザではなく、MultiRoleStudio を実行するマシンから行われます。接続先は環境に合わせてください。
-2. `ai_assistants_config.json` の `Strata` に OpenAI 互換の `base_url`（上記構成なら `https://192.168.1.41:8443/v1`）と使用するモデル名を設定します。`api_key_env` は `STRATA_API_KEY`、`web_search` は `false` です。
+2. `ai_assistants_config.json` の `Strata` に OpenAI 互換の `base_url`（上記構成なら `https://192.168.1.41:8443/v1`）と使用するモデル名を設定します。`api_key_env` は `STRATA_API_KEY` です。Strata 側でMCP検索サーバーを設定し、MultiRoleStudio の設定では `web_search: true` と `web_search_extra_body: {"strata_mcp": true}` を指定します。Strata API の `strata_mcp` オプションによって、検索処理はStrataサーバー上のMCPに委譲されます。
 3. API キーを、MultiRoleStudio 起動プロセスが参照できる環境変数 `STRATA_API_KEY` に設定します。キーの値はリポジトリや公開資料に記載しないでください。
 4. HTTPS 証明書の発行元 CA を **MultiRoleStudio 実行環境**で信頼させます。証明書の名前または IP アドレスも接続先と一致する必要があります。Caddy の `tls internal` を使う場合は、そのルート CA を安全な経路で確認し、実行環境の信頼ストアに登録します。ブラウザで警告を承認しても Python には引き継がれません。ブラウザ側から直接 HTTPS にアクセスする場合は、ブラウザ側でも別途信頼設定が必要です。
 5. Linux でシステム CA バンドルを更新しても Python の証明書検証に失敗する場合は、Web の起動前に次を設定します（パスは環境に応じて変更）。CA バンドルには通常の外部サービスにも必要な CA を含めてください。
@@ -125,12 +125,12 @@ Strata の構築例は [GTX 1070 Ti 2枚での Strata 実験記事](https://zenn
      "solo_bot": {
        "assistant": "Strata",
        "model": "qwen3.8-flash-next-iq3_s",
-       "web_search": false
+       "web_search": true
      }
    }
    ```
 
-7. 設定を反映するため Web を再起動し、solo で短い質問を送って回答を確認します。確認済み環境では回答と VOICEVOX による読み上げが動作しました。モデルの単価が `model_costs.csv` に未登録の場合、表示費用は既定単価による概算であり、Strata の実費ではありません。
+7. Web の「ウェブ検索」チェックをオンにして送信します。オフの場合は検索せず、オンでも `model_mapping.json` の割当が `true` でない人材は検索しません。確認済み環境では回答と VOICEVOX による読み上げが動作しました。モデルの単価が `model_costs.csv` に未登録の場合、表示費用は既定単価による概算であり、Strata の実費ではありません。
 
 #### 実行例
 
