@@ -312,6 +312,89 @@ function buildModel(events) {
   return { lanes, plays, scripts, height: y + 4, total: total + 1, horizon, ended, ready, gaps, map };
 }
 
+function playbackFromEvents(events) {
+  const utterances = new Map(events
+    .filter((e) => e.kind === "utterance" && typeof e.file === "string")
+    .map((e) => [e.file, e]));
+  const plays = [];
+  const browserPlays = [];
+  for (const event of events) {
+    if (typeof event.file !== "string") continue;
+    const start = Number.isFinite(event.t) ? event.t : 0;
+    if (event.kind === "play_start") {
+      const duration = Number.isFinite(event.duration)
+        ? event.duration
+        : Number.isFinite(utterances.get(event.file)?.duration) ? utterances.get(event.file).duration : 0;
+      const play = { start, end: start + duration, file: event.file, offset: Math.max(0, event.offset || 0), segment: event.duration !== undefined };
+      plays.push(play);
+      browserPlays.push(play);
+    } else if (event.kind === "speaker_play" && !event.failed) {
+      const end = Number.isFinite(event.end) ? event.end : start;
+      if (end > start) plays.push({ start, end, file: event.file, offset: Math.max(0, event.offset || 0) });
+    } else if (event.kind === "play_stop") {
+      for (const play of browserPlays.slice().reverse()) {
+        if (play.file === event.file && play.start <= start && !play.stopped) {
+          const end = Math.max(play.start, start);
+          play.end = play.segment ? Math.min(play.end, end) : end;
+          play.stopped = true;
+          break;
+        }
+      }
+    }
+  }
+  for (const play of browserPlays) {
+    delete play.stopped;
+    delete play.segment;
+  }
+
+  const recorded = new Map();
+  for (const play of plays) {
+    if (!recorded.has(play.file)) recorded.set(play.file, []);
+    recorded.get(play.file).push(play);
+  }
+  for (const [file, segments] of recorded) {
+    if (!utterances.has(file)) utterances.set(file, { t: Math.min(...segments.map((play) => play.start)) });
+  }
+  const scheduled = [];
+  let cursor = 0, shift = 0;
+  for (const [file, utterance] of [...utterances].sort((a, b) => (a[1].t || 0) - (b[1].t || 0))) {
+    const segments = recorded.get(file) || [];
+    recorded.delete(file);
+    if (segments.length) {
+      segments.sort((a, b) => a.start - b.start);
+      if (segments[0].start + shift < cursor) shift += cursor - (segments[0].start + shift);
+      for (const play of segments) {
+        const shifted = { ...play, start: play.start + shift, end: play.end + shift };
+        scheduled.push(shifted);
+        cursor = Math.max(cursor, shifted.end);
+      }
+    } else if (utterance.duration > 0) {
+      const start = Math.max(cursor, (utterance.t || 0) + shift);
+      scheduled.push({ start, end: start + utterance.duration, file, offset: 0 });
+      cursor = start + utterance.duration + 0.3;
+    }
+  }
+  for (const segments of recorded.values()) scheduled.push(...segments);
+  scheduled.sort((a, b) => a.start - b.start);
+
+  const starts = new Map();
+  const silenceSkips = [];
+  cursor = 0;
+  for (const play of scheduled) {
+    if (!starts.has(play.file)) starts.set(play.file, play.start);
+    if (play.start - cursor > 0.3) silenceSkips.push([cursor, play.start - 0.3]);
+    cursor = Math.max(cursor, play.start, play.end);
+  }
+  return {
+    plays: scheduled,
+    utterance_starts: [...starts.values()].sort((a, b) => a - b),
+    back_restart: 2,
+    tolerance: 0.01,
+    silence_skips: silenceSkips,
+    silence_tail: scheduled.length ? cursor : null,
+  };
+}
+
 let events = DATA.events || [];
 let model = buildModel(events);
 
@@ -669,18 +752,26 @@ function scrollParentToStart() {
 }
 
 async function toReplay() {
+  let fallbackWarning = "";
   try {
     const url = absUrl(DATA.playback_url);
     if (!url) throw new Error("再生データの URL がありません");
     const response = await fetch(`${url}?_=${Date.now()}`, { cache: "no-store" });
-    if (!response.ok) throw new Error(`再生データを取得できません (HTTP ${response.status})`);
-    const snapshot = await response.json();
+    let snapshot;
+    if (!response.ok && response.status === 404 && events.length) {
+      snapshot = { events, playback: playbackFromEvents(events) };
+      fallbackWarning = "再生データ API が見つからないため、ライブ記録から再生します。";
+    } else {
+      if (!response.ok) throw new Error(`再生データを取得できません (HTTP ${response.status})`);
+      snapshot = await response.json();
+    }
     events = snapshot.events;
     DATA.playback = snapshot.playback;
   } catch (error) {
     $("warning").textContent = `再生を開始できません: ${error.message}`;
     return;
   }
+  $("warning").textContent = fallbackWarning;
   LIVE = false;
   document.body.classList.remove("live");
   model = buildModel(events);

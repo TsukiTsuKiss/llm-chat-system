@@ -2029,6 +2029,19 @@ def test_live_replay_uses_snapshot_and_reports_fetch_failure(tmp_path: Path):
             assert page.evaluate("() => { now = 1.1; jumpUtterance(1); return now; }") == 5
             page.close()
             page = browser.new_page()
+            page.route("**/playback.json?*", lambda route: route.fulfill(status=404))
+            page.set_content(_render_page({
+                "live": True, "events": events,
+                "playback_url": "http://example.test/playback.json",
+            }))
+            page.evaluate("toReplay()")
+            page.evaluate("pause()")
+            assert page.evaluate("LIVE") is False
+            assert "ライブ記録から再生します" in page.locator("#warning").inner_text()
+            assert page.evaluate("DATA.playback.utterance_starts") == [1, 5]
+            assert page.evaluate("skipSilence(0)") == pytest.approx(0.7)
+            page.close()
+            page = browser.new_page()
             page.route("**/playback.json?*", lambda route: route.fulfill(status=503))
             page.set_content(_render_page({"live": True, "playback_url": "http://example.test/playback.json"}))
             page.evaluate("toReplay()")
