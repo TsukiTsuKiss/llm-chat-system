@@ -713,7 +713,7 @@ class AudioRelay:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._items: deque[tuple[Path | AudioSegment, Any]] = deque()
+        self._items: deque[tuple[Path | AudioSegment, Any, TimelineRecorder | None]] = deque()
         self._deadline: float | None = None
         self._handed_tag: Any = None
         self._started = False
@@ -723,10 +723,11 @@ class AudioRelay:
         self._offset: float | None = None
         # 設定すると、受け渡し・再生開始・再生終了の時刻を記録する
         self.timeline: TimelineRecorder | None = None
+        self._playing_timeline: TimelineRecorder | None = None
 
-    def push(self, path: Path | AudioSegment, tag: Any = None) -> None:
+    def push(self, path: Path | AudioSegment, tag: Any = None, *, timeline: TimelineRecorder | None = None) -> None:
         with self._lock:
-            self._items.append((path, tag))
+            self._items.append((path, tag, timeline))
 
     def started(self) -> None:
         """渡した音声の再生が始まった（ブラウザの play 通知）。"""
@@ -737,9 +738,9 @@ class AudioRelay:
             self._started = True
             self._started_at = now
             self._deadline = now + self._duration + self.GRACE_SECONDS
-            if self.timeline is not None:
+            if self._playing_timeline is not None:
                 extra = {"offset": self._offset, "duration": self._duration} if self._offset is not None else {}
-                self.timeline.add("play_start", file=self._handed_file, **extra)
+                self._playing_timeline.add("play_start", file=self._handed_file, **extra)
 
     def finished(self) -> None:
         with self._lock:
@@ -752,14 +753,15 @@ class AudioRelay:
                     f"[voice] stop 通知が音声の長さより早く届きました: 再生開始から {elapsed:.1f}秒 / 長さ {self._duration:.1f}秒",
                     file=sys.stderr,
                 )
-            if self.timeline is not None:
-                self.timeline.add("play_stop", file=self._handed_file)
+            if self._playing_timeline is not None:
+                self._playing_timeline.add("play_stop", file=self._handed_file)
             self._reset_current()
 
     def _reset_current(self) -> None:
         self._deadline = None
         self._handed_tag = None
         self._started = False
+        self._playing_timeline = None
 
     @property
     def playing_tag(self) -> Any:
@@ -776,7 +778,8 @@ class AudioRelay:
                 return None
             if not self._items:
                 return None
-            path, self._handed_tag = self._items.popleft()
+            path, self._handed_tag, timeline = self._items.popleft()
+            self._playing_timeline = timeline if timeline is not None else self.timeline
             if isinstance(path, AudioSegment):
                 self._handed_file = path.path.name
                 self._duration = _bytes_duration(path.wav)
@@ -1047,6 +1050,14 @@ class VoiceReader:
                     self._tasks.put((chunk, speech.entry, future, speech.path.name))
 
     def handle(self, event: Any, tag: Any = None) -> None:
+        if event.type == "step_done" and event.payload.get("desk_raw_response"):
+            self.discard_stream_speech()
+            self.timeline.add(
+                "step_done", talent_id=event.payload["talent_id"],
+                name=event.payload.get("display_name"), elapsed=event.payload.get("elapsed"),
+                **({"turn": self._turn} if self._turn is not None else {}),
+            )
+            return
         if event.type == "session_start":
             self.begin_session(event.payload["session_id"])
             return
@@ -1067,13 +1078,15 @@ class VoiceReader:
         if event.type == "step_error":
             self.discard_stream_speech()
             return
-        if event.type != "step_done" or self._out_dir is None:
+        if event.type not in ("step_done", "desk_speech") or self._out_dir is None:
             return
         talent_id = event.payload["talent_id"]
         self._names[talent_id] = event.payload.get("display_name") or talent_id
-        self.timeline.add(
-            "step_done", talent_id=talent_id, name=event.payload.get("display_name"), elapsed=event.payload.get("elapsed"), **turn
-        )
+        if event.type == "step_done":
+            self.timeline.add(
+                "step_done", talent_id=talent_id, name=event.payload.get("display_name"),
+                elapsed=event.payload.get("elapsed"), **turn
+            )
         entry = self._mapping.get(talent_id)
         if entry is None:
             self.discard_stream_speech()

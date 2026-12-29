@@ -8,6 +8,17 @@ python -m pytest tests/parity -v               # MultiRoleStudio（エンジン�
 python -m pytest tests/parity/test_repo_organizations.py -v   # 組織・人材・ワークフローの参照整合性
 ```
 
+秘書の Call／Jump、Web、音声タイムライン、セッション再生に関係する変更は、次のようにまとめて検証できます。LLM と音声合成はモックを使い、ブラウザ試験はローカルサーバーを使います。
+
+```bash
+python -m pytest -q \
+  tests/parity/test_desk_session.py tests/parity/test_org_router.py \
+  tests/parity/test_web_ui.py tests/parity/test_voice.py \
+  tests/parity/test_session_report.py --durations=10
+```
+
+失敗やスキップも結果に含まれるため、成功件数だけでなく原因を確認してください。必要な Chromium がない環境では、一部のブラウザ試験がスキップされます。
+
 ## 構成
 
 | パス | 内容 |

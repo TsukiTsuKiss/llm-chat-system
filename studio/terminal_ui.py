@@ -436,11 +436,16 @@ class TerminalModel:
                 self.active[tid].text += p["text"]
                 self.generating[tid] = f"{self.active[tid].name}（回答受信中）"
                 self.trim()
-        elif kind == "step_done":
+        elif kind in ("step_done", "desk_speech"):
             tid = p["talent_id"]
             message = self.active.pop(tid, None)
+            if p.get("desk_raw_response"):
+                if message is not None and message in self.messages:
+                    self.messages.remove(message)
+                self.generating.pop(tid, None)
+                return
             if message is None:
-                message = self.add(p.get("display_name", tid), "")
+                message = self.add(p.get("display_name") or tid, "")
             message.text = p["text"]
             files = self.voice_files.get(tid)
             if files:
@@ -449,7 +454,8 @@ class TerminalModel:
                     self.voice_messages[file] = message
                 if not files:
                     del self.voice_files[tid]
-            self.add("計測", format_step_metrics_line(p) + "\n")
+            if kind == "step_done":
+                self.add("計測", format_step_metrics_line(p) + "\n")
             self.generating.pop(tid, None)
             self.trim()
         elif kind == "step_error":
@@ -541,6 +547,8 @@ class OutputToEvents(io.TextIOBase):
 
 class TerminalSession:
     def __init__(self, ctx: SessionContext, args: argparse.Namespace) -> None:
+        from studio.desk_session import create_session_engine
+
         self.ctx, self.args = ctx, args
         self.events: queue.Queue[UIEvent] = queue.Queue(maxsize=256)
         self.requests: queue.Queue[str | PauseRequest | None] = queue.Queue()
@@ -549,7 +557,7 @@ class TerminalSession:
         self.cancel_voice = threading.Event()
         self.voice_lock = threading.Lock()
         self.voice: VoiceReader | None = None
-        self.engine = SessionEngine(ctx)
+        self.engine = create_session_engine(ctx)
         self.jump_arrival: dict[str, str] | None = None
         self.worker = threading.Thread(target=self._run, name="studio-terminal")
 
@@ -568,6 +576,7 @@ class TerminalSession:
     def _run(self) -> None:
         engine = self.engine
         voice: VoiceReader | None = None
+        voice_stack: list[VoiceReader | None] = []
         voice_drain_failed = False
         try:
             if self.args.voice or self.args.voicevox_url is not None:
@@ -622,6 +631,30 @@ class TerminalSession:
                                 raise RuntimeError("移動先のセッション記録がありません")
                             engine.state.logger.write_line({"type": "jump_arrival", **self.jump_arrival})
                             self.jump_arrival = None
+                        if event.type == "desk_voice_enter" and (self.args.voice or self.args.voicevox_url is not None):
+                            if voice:
+                                voice.drain()
+                            if event.payload["operation"] == "call":
+                                voice_stack.append(voice)
+                            elif voice:
+                                voice.close()
+                            voice = create_voice_reader(self.args, event.payload["context"])
+                            if voice:
+                                voice.on_progress = self.events.put
+                                voice.on_queued = lambda talent_id, file: self.events.put(
+                                    EngineEvent("ui_voice_queued", {"talent_id": talent_id, "file": file})
+                                )
+                                voice.begin_session(event.payload["session_id"])
+                            with self.voice_lock:
+                                self.voice = voice
+                                if voice and self.cancel_voice.is_set():
+                                    voice.cancel()
+                        elif event.type == "desk_voice_exit" and voice_stack:
+                            if voice:
+                                voice.close()
+                            voice = voice_stack.pop()
+                            with self.voice_lock:
+                                self.voice = voice
                         if voice:
                             voice.handle(event)
                         self.events.put(event)
@@ -631,6 +664,7 @@ class TerminalSession:
                     gen.close()
                 if voice:
                     voice.mark_turn_end()
+                self.ctx = engine.ctx
                 self.events.put(EngineEvent("ui_turn_done", {}))
         except Exception as exc:
             self.events.put(EngineEvent("ui_error", {"text": f"{type(exc).__name__}: {exc}"}))
@@ -650,6 +684,13 @@ class TerminalSession:
                             voice.close(wait=False)
                         else:
                             voice.close()
+                    for saved in voice_stack:
+                        if saved:
+                            if self.cancel_voice.is_set():
+                                saved.cancel()
+                                saved.close(wait=False)
+                            else:
+                                saved.close(wait=not voice_drain_failed)
                 except Exception as exc:
                     self.events.put(EngineEvent("ui_error", {"text": f"音声終了処理: {type(exc).__name__}: {exc}"}))
                 finally:
@@ -1268,7 +1309,21 @@ def run_terminal(screen: curses.window, ctx: SessionContext, args: argparse.Name
                                 })
                                 if not frame.call_logged:
                                     session.stop()
-                        elif event.type == "step_done" and frame.transcript.turns:
+                        elif event.type == "desk_jump":
+                            if stack:
+                                jump_id = uuid.uuid4().hex
+                                if not log_call(stack[-1], {
+                                    "type": "call_end", "call_kind": "interactive", "call_id": frame.call_id,
+                                    "child_session_id": frame.session_id, "status": "jumped", "jump_id": jump_id,
+                                }):
+                                    session.stop()
+                                    continue
+                                frame.call_id = uuid.uuid4().hex
+                                frame.call_logged = False
+                                frame.jump_id = jump_id
+                            ctx = session.engine.ctx
+                            frame.ctx = ctx
+                        elif event.type in ("step_done", "desk_speech") and not event.payload.get("desk_raw_response") and frame.transcript.turns:
                             frame.transcript.add(event.payload.get("display_name", event.payload["talent_id"]), event.payload["text"])
                         elif event.type == "step_error" and frame.transcript.turns:
                             frame.transcript.add("実行エラー", f"{event.payload['talent_id']}: {event.payload['error']}")

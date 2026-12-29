@@ -136,16 +136,22 @@ def test_org_change_handles_workflow_from_previous_choices(studio_root: Path, mo
         assert "meeting" not in [value for _, value in update["choices"]]
 
         change = next(fn for fn in demo.fns.values() if fn.name == "on_wf_change")
-        result = asyncio.run(demo.process_api(change, ["solo", "meeting", None, None], state=state))
+        result = asyncio.run(demo.process_api(change, ["solo", "meeting", None, None, None], state=state))
         assert result["data"][0]["value"] == ""
         assert "ワークフロー未設定" in result["data"][4]
 
-        result = asyncio.run(demo.process_api(change, ["solo", "../missing", None, None], state=state))
+        result = asyncio.run(demo.process_api(change, ["solo", "../missing", None, None, None], state=state))
         assert result["data"][0]["value"] == ""
         assert "存在しません" in result["data"][4]
 
         result = asyncio.run(demo.process_api(callback, ["nokuru", "meeting"], state=state))
         assert result["data"][0]["value"] == "meeting"
+
+        active = WebSession(root=studio_root)
+        active.ensure_engine("solo", "", False, 0.7)
+        active.called_participants.append("呼び出し先クレジット")
+        result = change.fn("solo", "", "", "", active)
+        assert "呼び出し先クレジット" in result[1]
 
         submit = next(fn for fn in demo.fns.values() if fn.name == "on_submit")
         session = WebSession(root=studio_root)
@@ -843,7 +849,7 @@ def test_capture_enabled_only_for_local_server(monkeypatch, args, environment_ho
         calls["enabled"] = kwargs["local_screen_capture"]
         return Demo()
 
-    monkeypatch.setattr(sys, "argv", ["MultiRoleStudioWeb.py", *args])
+    monkeypatch.setattr(sys, "argv", ["MultiRoleStudioWeb.py", "--no-browser", *args])
     if environment_host is None:
         monkeypatch.delenv("GRADIO_SERVER_NAME", raising=False)
     else:
@@ -857,6 +863,67 @@ def test_capture_enabled_only_for_local_server(monkeypatch, args, environment_ho
     web.main()
     assert calls["enabled"] is enabled
     assert calls["server_host"] == (environment_host or ("0.0.0.0" if "--host" in args else "127.0.0.1"))
+
+
+def test_call_timeline_available_while_browser_open_blocks(studio_root: Path, monkeypatch) -> None:
+    import builtins
+    import json
+    import socket
+    import sys
+    import threading
+    from urllib.request import urlopen
+
+    import MultiRoleStudioWeb as web
+
+    class Monitor:
+        def start(self): pass
+        def states(self): return []
+
+    sessions = studio_root / "sessions"
+    parent = sessions / "audio" / "parent"
+    child = sessions / "audio" / "child"
+    parent.mkdir(parents=True)
+    child.mkdir()
+    (sessions / "parent.jsonl").write_text(json.dumps({
+        "type": "secretary_handoff", "operation": "call", "child_session_id": "child",
+    }) + "\n", encoding="utf-8")
+    (sessions / "child.jsonl").write_text(
+        json.dumps({"type": "session_meta", "talents": {}}) + "\n", encoding="utf-8",
+    )
+    for folder, start in ((parent, 1), (child, 2)):
+        (folder / "timeline_meta.json").write_text(json.dumps({"started_at": start}), encoding="utf-8")
+        (folder / "timeline.jsonl").write_text(
+            json.dumps({"kind": "step_start", "t": 0, "talent_id": folder.name}) + "\n", encoding="utf-8",
+        )
+
+    browser_started = threading.Event()
+    release_browser = threading.Event()
+
+    def open_browser(_url):
+        browser_started.set()
+        return release_browser.wait(15)
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    def quit_after_check():
+        try:
+            assert browser_started.wait(10)
+            with urlopen(f"http://127.0.0.1:{port}/studio/audio/parent/timeline.jsonl", timeout=5) as response:
+                events = [json.loads(line) for line in response.read().splitlines()]
+            assert any(event.get("call_session_id") == "child" for event in events)
+            return "q"
+        finally:
+            release_browser.set()
+
+    monkeypatch.setattr(sys, "argv", ["MultiRoleStudioWeb.py", "--root", str(studio_root), "--port", str(port)])
+    monkeypatch.setattr(web, "engine_monitor", lambda _urls: Monitor())
+    monkeypatch.setattr(web, "expand_engine_spec", lambda *_args: "http://127.0.0.1:50021")
+    monkeypatch.setattr(web, "use_japanese_html_template", lambda: None)
+    monkeypatch.setattr(web.webbrowser, "open", open_browser)
+    monkeypatch.setattr(builtins, "input", quit_after_check)
+    web.main()
 
 
 def test_capture_button_adds_image_without_replacing_files(studio_root: Path, monkeypatch) -> None:
@@ -1341,9 +1408,12 @@ def test_session_regeneration_shows_live_timeline(studio_root: Path, monkeypatch
                     css=web.STUDIO_WEB_CSS, head=web.STUDIO_HEAD, allowed_paths=[str(session_dir / "audio")])
         web.mount_timeline_route(demo.app, studio_root)
         with sync_playwright() as playwright:
-            if not Path(playwright.chromium.executable_path).is_file():
-                pytest.skip("Playwright Chromium がインストールされていません")
-            browser = playwright.chromium.launch(headless=True)
+            executable = Path(playwright.chromium.executable_path)
+            if not executable.is_file():
+                executable = Path("/usr/bin/chromium")
+            if not executable.is_file():
+                pytest.skip("Chromium がインストールされていません")
+            browser = playwright.chromium.launch(headless=True, executable_path=str(executable))
             try:
                 page = browser.new_page()
                 page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
@@ -1361,7 +1431,7 @@ def test_session_regeneration_shows_live_timeline(studio_root: Path, monkeypatch
                 assert '"synth_start"' in response.text()
                 assert float(response.headers["x-studio-elapsed"]) >= 0
                 frame.wait_for_function("() => events.some(e => e.kind === 'synth_start')", timeout=10000)
-                assert frame.evaluate("model.lanes.map(lane => lane.label)") == ["voice.test"]
+                assert frame.evaluate("model.lanes.map(lane => lane.label)") == ["voice.test", "disabled.test"]
                 assert frame.evaluate("model.lanes[0].bars.some(bar => bar.open)") is True
                 page.route("**/studio/regeneration/**", lambda route: route.abort())
                 frame.wait_for_function(

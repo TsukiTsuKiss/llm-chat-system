@@ -1,0 +1,21 @@
+{
+  "name": "秘書による振り分け",
+  "description": "依頼に合う組織を提案し、承認後に呼び出す",
+  "slots": {
+    "assistant": {
+      "description": "利用者の依頼を整理する秘書",
+      "count": "1"
+    }
+  },
+  "phases": [
+    {
+      "type": "serial",
+      "steps": [
+        {
+          "slot": "assistant",
+          "action": "利用者の依頼を整理し、与えられた回答形式に従って答える"
+        }
+      ]
+    }
+  ]
+}

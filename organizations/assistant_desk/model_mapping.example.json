@@ -1,0 +1,7 @@
+{
+  "tsumugi": {
+    "assistant": "Groq",
+    "model": "openai/gpt-oss-120b",
+    "web_search": false
+  }
+}

@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import threading
+import webbrowser
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -140,7 +142,7 @@ body:has(#studio-voice-cb input:checked) .studio-voice-credit {
 .studio-chat-footer {
   flex: 0 0 auto !important;
 }
-/* セッションタブ: レポート小窓は可変、操作ボタン行は常に viewport 内に残す */
+/* セッションタブ: 狭い画面ではパネル自体もスクロールする */
 #studio-session-panel {
   display: flex !important;
   flex-direction: column !important;
@@ -157,7 +159,7 @@ body:has(#studio-voice-cb input:checked) .studio-voice-credit {
 }
 .studio-session-report-wrap {
   flex: 1 1 0 !important;
-  min-height: 0 !important;
+  min-height: 160px !important;
   max-height: none !important;
   overflow-y: auto !important;
   margin: 0.25rem 0 0.5rem;
@@ -176,6 +178,12 @@ body:has(#studio-voice-cb input:checked) .studio-voice-credit {
 .studio-session-report .mermaid .nodeLabel,
 .studio-session-report .mermaid .label {
   color: #0f172a !important;
+}
+.studio-session-report .mermaid g.node[class*="studio-call-"] {
+  cursor: pointer;
+}
+.studio-session-report .mermaid g.node[class*="studio-call-"]:focus {
+  outline: 2px solid #38bdf8;
 }
 .studio-session-report[data-flow-theme="dark"] .mermaid foreignObject,
 .studio-session-report[data-flow-theme="dark"] .mermaid foreignObject div,
@@ -329,6 +337,61 @@ document.addEventListener('paste', (event) => {
   studioAttachClipboardImages(images);
   if (!event.clipboardData.types.includes('text/plain')) event.preventDefault();
 });
+
+function studioCallNode(target) {
+  if (!(target instanceof Element)) return null;
+  const node = target.closest('.studio-session-report .mermaid g.node');
+  if (!node) return null;
+  const cls = [...node.classList].find((item) => /^studio-call-[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(item));
+  return cls ? [node, cls.slice('studio-call-'.length)] : null;
+}
+
+let studioCallNonce = 0;
+function studioOpenCall(target) {
+  const match = studioCallNode(target);
+  if (!match) return false;
+  const input = document.querySelector('#studio-call-navigation textarea, #studio-call-navigation input');
+  if (!input) {
+    alert('セッション切替の準備ができていません。');
+    return true;
+  }
+  const value = JSON.stringify({id: match[1], nonce: ++studioCallNonce});
+  const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value')?.set;
+  if (setter) setter.call(input, value);
+  else input.value = value;
+  input.dispatchEvent(new Event('input', {bubbles: true}));
+  input.dispatchEvent(new Event('change', {bubbles: true}));
+  return true;
+}
+
+document.addEventListener('click', (event) => {
+  if (studioOpenCall(event.target)) event.preventDefault();
+});
+document.addEventListener('keydown', (event) => {
+  if ((event.key === 'Enter' || event.key === ' ') && studioOpenCall(event.target)) event.preventDefault();
+});
+
+function studioMarkCallNodes() {
+  document.querySelectorAll('.studio-session-report .mermaid g.node[class*="studio-call-"]').forEach((node) => {
+    const match = studioCallNode(node);
+    if (!match) return;
+    node.setAttribute('tabindex', '0');
+    node.setAttribute('role', 'link');
+    node.setAttribute('aria-label', `呼び出し先セッション ${match[1]} を開く`);
+  });
+}
+function studioWatchCallNodes() {
+  new MutationObserver((changes) => {
+    if (changes.some((change) =>
+      (change.target instanceof Element && change.target.closest('.studio-session-report')) ||
+      [...change.addedNodes].some((node) => node instanceof Element &&
+        (node.matches('.studio-session-report') || node.querySelector('.studio-session-report')))
+    )) studioMarkCallNodes();
+  }).observe(document.body, {childList: true, subtree: true});
+  studioMarkCallNodes();
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', studioWatchCallNodes, {once: true});
+else studioWatchCallNodes();
 
 document.addEventListener('click', async (event) => {
   if (!(event.target instanceof Element)) return;
@@ -665,7 +728,7 @@ def build_ui(
                             step=0.1,
                             value=default_temperature,
                         )
-                        talents_md = gr.Markdown("**参加人材**")
+                        talents_md = gr.Markdown("**参加人材**", elem_id="studio-participants")
                     with gr.Column(scale=3, elem_classes=["studio-chat-column"]):
                         chatbot = gr.Chatbot(
                             label="チャット",
@@ -776,6 +839,7 @@ def build_ui(
             workflow_value: str,
             last_valid_wf: str,
             pending_hint: str,
+            session: WebSession,
         ) -> tuple[dict, dict | str, str, str, str]:
             if workflow_value and (
                 workflow_value not in list_workflows(root)
@@ -794,7 +858,15 @@ def build_ui(
                 )
                 return gr.update(value=revert), gr.update(), revert, note, note
 
-            talents = load_org_panel(root, org_id, workflow_value, mapping_profile)[0]
+            if (
+                session.engine is not None
+                and session.org_id == org_id
+                and session.workflow_id == (workflow_value or None)
+                and session.participant_entry
+            ):
+                talents = session.participants_markdown()
+            else:
+                talents = load_org_panel(root, org_id, workflow_value, mapping_profile)[0]
             return gr.update(), talents, workflow_value, "", ""
 
         def on_wf_input(org_id: str, workflow_value: str) -> dict:
@@ -804,7 +876,7 @@ def build_ui(
         def on_observer_org_change(org_id: str) -> dict:
             return gr.update(choices=observer_choices(org_id), value=None)
 
-        def on_new_chat(session: WebSession):
+        def on_new_chat(session: WebSession, org_id: str, workflow_value: str):
             summary = session.reset_chat()
             status = "新規チャットを開始しました"
             if summary:
@@ -820,6 +892,7 @@ def build_ui(
                 gr.update(value=silent_wav()),
                 "",
                 gr.update(value="", visible=False),
+                load_org_panel(root, org_id, workflow_value, mapping_profile)[0],
             )
 
         def on_submit(
@@ -848,6 +921,7 @@ def build_ui(
                         gr.update(),
                         _msg_input_update(),
                         _upload_input_update(),
+                        gr.update(),
                         gr.update(),
                     )
                     return
@@ -884,6 +958,7 @@ def build_ui(
                         _msg_input_update(placeholder, clear=first and clear_upload),
                         _upload_input_update(clear_upload),
                         last_rag_injection_preview(session),
+                        session.participants_update(),
                     )
                     if clear_upload:
                         first = False
@@ -896,6 +971,7 @@ def build_ui(
                     _msg_input_update(),
                     _upload_input_update(),
                     gr.update(),
+                    session.participants_update(),
                 )
 
         def on_choice(session: WebSession, choice: str):
@@ -911,6 +987,7 @@ def build_ui(
                     _msg_input_update(placeholder),
                     _upload_input_update(clear_upload),
                     last_rag_injection_preview(session),
+                    session.participants_update(),
                 )
                 return
             for messages, status, show_choice, placeholder, clear_upload in result:
@@ -922,6 +999,7 @@ def build_ui(
                     _msg_input_update(placeholder, clear=first),
                     _upload_input_update(clear_upload),
                     last_rag_injection_preview(session),
+                    session.participants_update(),
                 )
                 first = False
 
@@ -1092,7 +1170,7 @@ def build_ui(
         )
         wf_dd.change(
             on_wf_change,
-            inputs=[org_dd, wf_dd, valid_wf_state, pending_wf_hint_state],
+            inputs=[org_dd, wf_dd, valid_wf_state, pending_wf_hint_state, session_state],
             outputs=[wf_dd, talents_md, valid_wf_state, pending_wf_hint_state, wf_note_md],
         )
         wf_dd.input(
@@ -1114,7 +1192,7 @@ def build_ui(
 
         new_chat_btn.click(
             on_new_chat,
-            inputs=[session_state],
+            inputs=[session_state, org_dd, wf_dd],
             outputs=[
                 chatbot,
                 session_state,
@@ -1126,6 +1204,7 @@ def build_ui(
                 audio_player,
                 playing_box,
                 live_timing,
+                talents_md,
             ],
         )
 
@@ -1153,6 +1232,7 @@ def build_ui(
             msg_tb,
             upload_files,
             rag_inject_md,
+            talents_md,
         ]
 
         def add_capture(files, marker: str, request: gr.Request):
@@ -1221,12 +1301,12 @@ def build_ui(
         continue_btn.click(
             on_choice,
             inputs=[session_state, gr.State("continue")],
-            outputs=[chatbot, session_state, status_tb, choice_row, msg_tb, upload_files, rag_inject_md],
+            outputs=[chatbot, session_state, status_tb, choice_row, msg_tb, upload_files, rag_inject_md, talents_md],
         )
         exit_btn.click(
             on_choice,
             inputs=[session_state, gr.State("exit")],
-            outputs=[chatbot, session_state, status_tb, choice_row, msg_tb, upload_files, rag_inject_md],
+            outputs=[chatbot, session_state, status_tb, choice_row, msg_tb, upload_files, rag_inject_md, talents_md],
         )
 
     mount_timeline_route(demo.app, root)
@@ -1300,7 +1380,7 @@ def main() -> None:
         server_name=server_host,
         server_port=args.port,
         share=args.share,
-        inbrowser=not args.no_browser,
+        inbrowser=False,
         theme=gr.themes.Soft(),
         css=STUDIO_WEB_CSS,
         head=STUDIO_HEAD,
@@ -1309,6 +1389,16 @@ def main() -> None:
     )
     # launch 後の app にも載せる（起動時にルートが差し替わるとライブの棒が取れない）
     mount_timeline_route(demo.app, root)
+    if not args.no_browser:
+        def open_browser() -> None:
+            url = demo.share_url if demo.share else demo.local_url
+            try:
+                if not webbrowser.open(url):
+                    logging.warning("ブラウザを自動起動できません。表示された URL を手動で開いてください。")
+            except (OSError, webbrowser.Error) as exc:
+                logging.warning("ブラウザを自動起動できません: %s", exc)
+
+        threading.Thread(target=open_browser, daemon=True).start()
     print("[INFO] サーバー起動完了。終了するには q + Enter を押してください。")
     try:
         while True:

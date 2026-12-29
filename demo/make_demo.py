@@ -487,6 +487,7 @@ def scene_session(d: Demo, args) -> None:
     d.caption("レポートには、参加人材・使ったモデル・音声・費用がまとまります", 3.0)
     d.wait(2.0)
     show_flow(d, "フロー図（Mermaid）: 誰がどの順で話したかが図になり、並列の発言は枝分かれで表されます")
+    d.caption("組織間 Call のあるセッションでは、フロー図の呼び出し先を選んで子セッションを開き、親に戻れます", 3.0)
 
     page.get_by_label("ライト", exact=True).check()
     d.wait(1.5)
@@ -506,7 +507,7 @@ def scene_session(d: Demo, args) -> None:
     d.wait(3.0)
 
     if not args.no_voice:
-        d.caption("タイミング再生: 質問・回答と音声合成・再生の流れを、あとから見直せます", 2.5)
+        d.caption("タイミング再生: 質問・回答と音声合成・再生の流れを見直せます。Call 先も親の再生に含まれます", 2.5)
         open_timing_replay(d)
         page.locator("#studio-session-timing iframe").scroll_into_view_if_needed()
         d.caption("幅「全体」は時間軸を画面に収め、バーは再生位置まで表示します", 2.5)

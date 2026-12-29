@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,10 +13,13 @@ from studio.artifacts import apply_session_artifacts, save_sandbox_from_session
 from studio.minutes import save_minutes_from_session
 from studio.session_report import (
     FlowTheme,
+    call_child_session_id,
     export_session_markdown,
     load_session_markdown,
+    read_jsonl,
     session_dropdown_choices,
     session_filter_options,
+    session_log_path,
 )
 from studio.user_context_update import (
     apply_context_draft,
@@ -134,6 +138,7 @@ def build_sessions_tab(root: Path, handles: SessionsHandles, _demo: gr.Blocks) -
             gr.Markdown(
                 "`sessions/*.jsonl` の一覧表示、Markdown レポート閲覧、エクスポート（§8.5）。"
                 " 下段は **JSONL から生成したレポート**（生ログではありません）。"
+                " フロー図の Call／Jump を選ぶと呼び出し先を表示し、「親に戻る」で元のレポートに戻れます。"
                 " **再開** は分岐セッションとしてチャットタブへ読み込みます（§7.2）。"
                 " **議事録** は JSON 正本 + Markdown 派生（§7.3）。"
                 " **成果物採用** は sandbox → 作業ツリー + Git コミット（§7.6）。"
@@ -171,6 +176,9 @@ def build_sessions_tab(root: Path, handles: SessionsHandles, _demo: gr.Blocks) -
                     scale=1,
                 )
                 refresh_btn = gr.Button("一覧更新", **_ACTION_BTN)
+                parent_btn = gr.Button("親に戻る", interactive=False, **_ACTION_BTN)
+            call_navigation = gr.Textbox(visible="hidden", elem_id="studio-call-navigation")
+            navigation_history = gr.State([])
             with gr.Column(elem_classes=["studio-session-report-wrap"]):
                 report_md = gr.Markdown(initial_report, elem_classes=["studio-session-report"])
             with gr.Row(elem_id="studio-session-actions"):
@@ -228,6 +236,44 @@ def build_sessions_tab(root: Path, handles: SessionsHandles, _demo: gr.Blocks) -
             _hide_export(),
             "",
         )
+
+    def navigate_to(target: str, history: list[str], theme_label: str, org: str, workflow: str):
+        choices = session_dropdown_choices(root, organization=org or "", workflow=workflow or "")
+        org_update, workflow_update = gr.skip(), gr.skip()
+        if target not in {session_id for _, session_id in choices}:
+            choices = session_dropdown_choices(root)
+            if target not in {session_id for _, session_id in choices}:
+                return (gr.skip(), gr.skip(), gr.skip(), "セッション記録が見つかりません。", gr.skip(), gr.skip(), gr.skip(), gr.skip())
+            organizations, workflows = session_filter_options(root)
+            org_update = gr.update(choices=_filter_choices(organizations), value="")
+            workflow_update = gr.update(choices=_filter_choices(workflows), value="")
+        report, export, message = on_session_select(target, theme_label)
+        return (
+            gr.update(choices=choices, value=target), report, export, message,
+            org_update, workflow_update, history, gr.update(interactive=bool(history)),
+        )
+
+    def on_call_navigation(request: str, current: str | None, history: list[str], theme_label: str, org: str, workflow: str):
+        try:
+            payload = json.loads(request)
+            target = payload.get("id") if isinstance(payload, dict) else None
+            available = {session_id for _, session_id in session_dropdown_choices(root)}
+            if current not in available:
+                raise ValueError("表示中のセッションが見つかりません。")
+            records = read_jsonl(session_log_path(root, current))
+            if not isinstance(target, str) or target not in {call_child_session_id(record) for record in records}:
+                raise ValueError("このセッションに指定された呼び出し先はありません。")
+            return navigate_to(target, [*history, current], theme_label, org, workflow)
+        except (OSError, ValueError) as exc:
+            return (gr.skip(), gr.skip(), gr.skip(), f"セッションを開けません: {exc}", gr.skip(), gr.skip(), history, gr.update(interactive=bool(history)))
+
+    def on_parent_navigation(history: list[str], theme_label: str, org: str, workflow: str):
+        if not history:
+            return (gr.skip(), gr.skip(), gr.skip(), "戻る親セッションがありません。", gr.skip(), gr.skip(), history, gr.update(interactive=False))
+        try:
+            return navigate_to(history[-1], history[:-1], theme_label, org, workflow)
+        except (OSError, ValueError) as exc:
+            return (gr.skip(), gr.skip(), gr.skip(), f"親セッションを開けません: {exc}", gr.skip(), gr.skip(), history, gr.update(interactive=True))
 
     def on_refresh(current: str | None, theme_label: str, org: str, workflow: str):
         # 一覧とフィルタの選択肢を再計算する。組織とワークフローは互いに相手の選択で絞られる
@@ -487,6 +533,22 @@ def build_sessions_tab(root: Path, handles: SessionsHandles, _demo: gr.Blocks) -
             inputs=[session_dd, flow_theme_radio, filter_org_dd, filter_wf_dd],
             outputs=[session_dd, report_md, export_file, session_msg, filter_org_dd, filter_wf_dd],
         )
+    navigation_outputs = [
+        session_dd, report_md, export_file, session_msg, filter_org_dd, filter_wf_dd,
+        navigation_history, parent_btn,
+    ]
+    call_navigation.change(
+        on_call_navigation,
+        inputs=[call_navigation, session_dd, navigation_history, flow_theme_radio, filter_org_dd, filter_wf_dd],
+        outputs=navigation_outputs,
+    )
+    parent_btn.click(
+        on_parent_navigation,
+        inputs=[navigation_history, flow_theme_radio, filter_org_dd, filter_wf_dd],
+        outputs=navigation_outputs,
+    )
+    for selector in (session_dd, filter_org_dd, filter_wf_dd):
+        selector.input(lambda: ([], gr.update(interactive=False)), outputs=[navigation_history, parent_btn])
     session_dd.change(
         on_session_select,
         inputs=[session_dd, flow_theme_radio],

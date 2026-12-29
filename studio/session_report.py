@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -195,22 +196,41 @@ def _mermaid_init_line(flow_theme: FlowTheme) -> str:
     return f"%%{{init: {json.dumps(payload, ensure_ascii=False)} }}%%"
 
 
+def call_child_session_id(record: dict[str, Any]) -> str | None:
+    if not (
+        record.get("type") == "secretary_handoff"
+        or (record.get("type") == "call_start" and record.get("call_kind") == "interactive")
+    ):
+        return None
+    child_id = record.get("child_session_id")
+    if isinstance(child_id, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", child_id):
+        return child_id
+    return None
+
+
 def _build_mermaid_flow(
     records: list[dict[str, Any]],
     *,
     flow_theme: FlowTheme = "light",
+    child_sessions: dict[str, list[dict[str, Any]]] | None = None,
 ) -> str:
     lines = ["```mermaid", _mermaid_init_line(flow_theme), "flowchart TD"]
     node_counter = 0
     prev_node: str | None = None
     parallel_buffer: list[dict[str, Any]] = []
 
-    def append_node(label: str) -> str:
+    def append_node(label: str, *, call: bool = False) -> str:
         nonlocal node_counter
         node_counter += 1
         node_id = f"N{node_counter}"
-        safe = label.replace('"', "'")
-        lines.append(f'  {node_id}["{safe}"]')
+        safe = (
+            label.replace("#", "#35;")
+            .replace("&", "#amp;")
+            .replace('"', "#quot;")
+            .replace("<", "#lt;")
+            .replace(">", "#gt;")
+        )
+        lines.append(f'  {node_id}[["{safe}"]]' if call else f'  {node_id}["{safe}"]')
         return node_id
 
     def link(from_id: str | None, to_id: str) -> None:
@@ -237,6 +257,10 @@ def _build_mermaid_flow(
             prev_node = join
         parallel_buffer = []
 
+    completed = {
+        (r.get("type"), r.get("proposal_id") if r.get("type") == "secretary_return" else r.get("call_id"))
+        for r in records if r.get("type") in ("secretary_return", "call_end")
+    }
     for record in records:
         record_type = record.get("type")
         if record_type == "user_input":
@@ -244,7 +268,7 @@ def _build_mermaid_flow(
             text = (record.get("text") or "").replace("\n", " ")
             if len(text) > 40:
                 text = text[:37] + "..."
-            label = text.replace('"', "'") or "user"
+            label = text or "user"
             node = append_node(f"👤 {label}")
             link(prev_node, node)
             prev_node = node
@@ -256,12 +280,59 @@ def _build_mermaid_flow(
             node = append_node(f"🤖 {record.get('talent_id', '?')}")
             link(prev_node, node)
             prev_node = node
+        elif record_type == "secretary_handoff" or (
+            record_type == "call_start" and record.get("call_kind") == "interactive"
+        ):
+            flush_parallel()
+            operation = str(record.get("operation") or "call").upper()
+            organization = str(record.get("organization") or "?")
+            workflow = str(record.get("workflow") or DIRECT_WORKFLOW_LABEL)
+            child_id = str(record.get("child_session_id") or "?")
+            node = append_node(f"{operation} | 組織: {organization} | ワークフロー: {workflow} | セッション: {child_id}", call=True)
+            valid_child_id = call_child_session_id(record)
+            if valid_child_id:
+                lines.append(f"  class {node} studio-call-{valid_child_id}")
+            link(prev_node, node)
+            prev_node = node
+            end_type = "secretary_return" if record_type == "secretary_handoff" else "call_end"
+            call_id = record.get("proposal_id") if record_type == "secretary_handoff" else record.get("call_id")
+            if operation == "CALL" and (end_type, call_id) not in completed:
+                node = append_node("結果: 未帰還（実行中または中断）")
+                link(prev_node, node)
+                prev_node = node
+        elif record_type == "secretary_return" or (
+            record_type == "call_end" and record.get("call_kind") == "interactive"
+        ):
+            flush_parallel()
+            status = str(record.get("status") or "unknown")
+            result = _call_result(record, child_sessions)
+            label = {"returned": "返却", "error": "失敗", "interrupted": "中断", "jumped": "移動"}.get(status, status)
+            preview = " ".join(result.split())
+            if len(preview) > 120:
+                preview = preview[:117] + "..."
+            node = append_node(f"結果: {label}" + (f" | {preview}" if preview else ""))
+            link(prev_node, node)
+            prev_node = node
 
     flush_parallel()
     if node_counter == 0:
         lines.append('  empty["（記録なし）"]')
     lines.append("```")
     return "\n".join(lines)
+
+
+def _call_result(
+    record: dict[str, Any], child_sessions: dict[str, list[dict[str, Any]]] | None,
+) -> str:
+    result = record.get("result")
+    if isinstance(result, str) and result.strip():
+        return result.strip()
+    child_id = record.get("child_session_id")
+    child = (child_sessions or {}).get(child_id, [])
+    return "\n\n".join(
+        f"{step.get('talent_id', '?')}: {step.get('text', '')}"
+        for step in child if step.get("type") == "step" and step.get("text")
+    )
 
 
 def _build_step_summary_table(records: list[dict[str, Any]], meta: dict[str, Any]) -> str:
@@ -298,6 +369,7 @@ def generate_session_markdown(
     *,
     session_id: str | None = None,
     flow_theme: FlowTheme = "light",
+    child_sessions: dict[str, list[dict[str, Any]]] | None = None,
 ) -> str:
     if not records:
         return "_セッションログが空です_"
@@ -360,7 +432,37 @@ def generate_session_markdown(
             cells = [name, f"`{talent_id}`", role, models.get("assistant", "?"), models.get("model") or "-", voice]
             lines.append("| " + " | ".join(str(c).replace("|", "\\|") for c in cells) + " |")
 
-    lines.extend(["", "## フロー", "", _build_mermaid_flow(records, flow_theme=flow_theme)])
+    lines.extend(["", "## フロー", "", _build_mermaid_flow(records, flow_theme=flow_theme, child_sessions=child_sessions)])
+
+    handoffs = [
+        r for r in records
+        if r.get("type") == "secretary_handoff" or (
+            r.get("type") == "call_start" and r.get("call_kind") == "interactive"
+        )
+    ]
+    if handoffs:
+        lines.extend(["", "## 呼び出し結果", ""])
+        for handoff in handoffs:
+            secretary = handoff.get("type") == "secretary_handoff"
+            end_type = "secretary_return" if secretary else "call_end"
+            key = "proposal_id" if secretary else "call_id"
+            ending = next((r for r in records if r.get("type") == end_type and r.get(key) == handoff.get(key)), None)
+            operation = str(handoff.get("operation") or "call").upper()
+            organization = str(handoff.get("organization") or "?")
+            workflow = _workflow_label(handoff.get("workflow"))
+            child_id = str(handoff.get("child_session_id") or "?")
+            lines.extend([
+                f"### {operation}: {organization} / {workflow}", "",
+                f"- **呼び出し先セッション**: `{child_id}`",
+                f"- **状態**: {ending.get('status') if ending else ('移動先で継続' if operation == 'JUMP' else '未帰還')}",
+                "",
+            ])
+            result = _call_result(ending or handoff, child_sessions)
+            if result:
+                lines.extend(["> " + line for line in result.splitlines()])
+            else:
+                lines.append("_呼び出し先の結果記録はありません。_")
+            lines.append("")
 
     table = _build_step_summary_table(records, meta)
     if table:
@@ -422,10 +524,19 @@ def load_session_markdown(
     path = session_log_path(root, session_id)
     if not path.is_file():
         return f"_ログが見つかりません: `{path}`_"
+    records = read_jsonl(path)
+    child_sessions: dict[str, list[dict[str, Any]]] = {}
+    for record in records:
+        if record.get("type") not in ("secretary_handoff", "call_start"):
+            continue
+        child_id = record.get("child_session_id")
+        if isinstance(child_id, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", child_id):
+            child_sessions[child_id] = read_jsonl(session_log_path(root, child_id))
     return generate_session_markdown(
-        read_jsonl(path),
+        records,
         session_id=session_id,
         flow_theme=flow_theme,
+        child_sessions=child_sessions,
     )
 
 

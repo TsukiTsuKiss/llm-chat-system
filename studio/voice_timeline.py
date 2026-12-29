@@ -22,6 +22,7 @@ REPLAY_FILE = "replay.html"
 _TEMPLATE = Path(__file__).with_name("voice_replay.html")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 RECONSTRUCTED_AUDIO_DIR = "reconstructed"
+_INTERNAL_CALL_SUMMARY = "呼び出し先からの結果を、利用者の依頼に沿って整理してください。\n\n"
 
 
 def replay_audio_dir(root: Path, session_id: str, data: dict[str, Any]) -> Path:
@@ -34,12 +35,93 @@ def replay_audio_dir(root: Path, session_id: str, data: dict[str, Any]) -> Path:
 
 
 def replay_audio_file(directory: Path, filename: str) -> Path:
+    if "::" in filename:
+        session_id, filename = filename.split("::", 1)
+        if not _SESSION_ID_RE.fullmatch(session_id):
+            raise ValueError("呼び出し先のセッションIDが不正です")
+        reconstructed = directory.name == RECONSTRUCTED_AUDIO_DIR and directory.parent.parent.name == "audio"
+        session_dir = directory.parent if reconstructed else directory
+        audio_root = session_dir.parent.resolve()
+        directory = audio_root / session_id
+        if directory.resolve().parent != audio_root:
+            raise ValueError(f"呼び出し先の音声ディレクトリがセッション外を指しています: {session_id}")
     if not filename or Path(filename).name != filename or not filename.endswith(".wav"):
         raise ValueError(f"不正な音声ファイル名: {filename!r}")
     path = directory / filename
     if path.resolve().parent != directory.resolve():
         raise ValueError(f"音声ファイルがセッション外を指しています: {filename}")
     return path
+
+
+def _call_timeline_events(
+    root: Path, session_id: str, events: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, str], list[str]]:
+    from studio.session_report import read_jsonl, session_log_path
+
+    audio_root = Path(root) / "sessions" / "audio"
+    records = read_jsonl(session_log_path(root, session_id))
+    calls = [r for r in records if r.get("type") == "secretary_handoff" and r.get("operation") == "call"]
+    if not calls:
+        return events, {}, []
+    meta_path = audio_root / session_id / "timeline_meta.json"
+    if not meta_path.is_file():
+        return events, {}, ["Call のタイミング記録を結合できません: 親の開始時刻がありません。"]
+    parent_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    parent_start = parent_meta["started_at"]
+    merged = list(events)
+    names: dict[str, str] = {}
+    warnings: list[str] = []
+    for call in calls:
+        child_id = call.get("child_session_id")
+        if not isinstance(child_id, str) or not _SESSION_ID_RE.fullmatch(child_id):
+            warnings.append("Call のタイミング記録を結合できません: 子セッション ID が不正です。")
+            continue
+        child_dir = audio_root / child_id
+        child_meta_path = child_dir / "timeline_meta.json"
+        child_timeline_path = child_dir / TIMELINE_FILE
+        if not child_meta_path.is_file() or not child_timeline_path.is_file():
+            warnings.append(f"Call 先 {child_id} のタイミング記録がありません。")
+            continue
+        timing_meta = json.loads(child_meta_path.read_text(encoding="utf-8"))
+        parent_clock = parent_meta.get("started_monotonic")
+        child_clock = timing_meta.get("started_monotonic")
+        if isinstance(parent_clock, (int, float)) and isinstance(child_clock, (int, float)) and child_clock >= parent_clock:
+            offset = child_clock - parent_clock
+        else:
+            offset = timing_meta["started_at"] - parent_start
+        if offset < 0:
+            warnings.append(f"Call 先 {child_id} の開始時刻が親より前のため、時刻は推定です。")
+            offset = 0
+        child_meta = next(
+            (r for r in read_jsonl(session_log_path(root, child_id)) if r.get("type") == "session_meta"), {}
+        )
+        names.update(child_meta.get("talents") or {})
+        parent_turn = next(
+            (e.get("turn") for e in reversed(events)
+             if e.get("kind") == "turn_start" and e.get("t", 0) <= offset),
+            None,
+        )
+        snapshot = timeline_snapshot_bytes(root, child_id)
+        if snapshot is None:
+            warnings.append(f"Call 先 {child_id} のタイミング記録を読み込めません。")
+            continue
+        for event in _snapshot_events(snapshot):
+            if event.get("kind") in ("turn_start", "turn_end", "end"):
+                continue
+            item = dict(event)
+            item["call_session_id"] = child_id
+            if isinstance(parent_turn, int):
+                item["turn"] = parent_turn
+            else:
+                item.pop("turn", None)
+            item["t"] = round(float(item.get("t", 0)) + offset, 3)
+            if isinstance(item.get("end"), (int, float)):
+                item["end"] = round(item["end"] + offset, 3)
+            if isinstance(item.get("file"), str):
+                item["file"] = f"{child_id}::{item['file']}"
+            merged.append(item)
+    merged.sort(key=lambda event: event.get("t", 0))
+    return merged, names, warnings
 
 
 class RegenerationTimeline:
@@ -154,7 +236,10 @@ class TimelineRecorder:
         if self._first_write:
             self._out_dir.mkdir(parents=True, exist_ok=True)
             (self._out_dir / "timeline_meta.json").write_text(
-                json.dumps({"session_id": self._session_id, "started_at": self._started_at_wall}),
+                json.dumps({
+                    "session_id": self._session_id, "started_at": self._started_at_wall,
+                    "started_monotonic": self._t0,
+                }),
                 encoding="utf-8",
             )
         mode = "w" if self._first_write else "a"
@@ -330,11 +415,15 @@ def _user_input_texts(root: Path, session_id: str) -> list[str]:
     path = session_log_path(root, session_id)
     if not path.is_file():
         return []
+    records = read_jsonl(path)
+    meta = next((record for record in records if record.get("type") == "session_meta"), {})
     texts: list[str] = []
-    for record in read_jsonl(path):
+    for record in records:
         if record.get("type") != "user_input":
             continue
-        shown = clean_for_speech(str(record.get("text") or ""), strip_backstage=False)
+        raw = str(record.get("text") or "")
+        internal = meta.get("organization") == "assistant_desk" and raw.startswith(_INTERNAL_CALL_SUMMARY)
+        shown = "" if internal else clean_for_speech(raw, strip_backstage=False)
         texts.append(shown)
     return texts
 
@@ -352,8 +441,8 @@ def _infer_legacy_turns(root: Path, session_id: str, events: list[dict[str, Any]
             turns[-1].append(record.get("talent_id"))
         elif record.get("type") in ("step_error", "user_interrupt"):
             return False
-    starts = [e for e in events if e.get("kind") == "step_start"]
-    dones = [e for e in events if e.get("kind") == "step_done"]
+    starts = [e for e in events if e.get("kind") == "step_start" and not e.get("call_session_id")]
+    dones = [e for e in events if e.get("kind") == "step_done" and not e.get("call_session_id")]
     if not turns or any(len(turn) != 1 for turn in turns) or len(starts) != len(turns) or len(dones) != len(turns):
         return False
     for turn, start, done in zip(turns, starts, dones):
@@ -436,7 +525,10 @@ def match_replay_steps(records: list[dict[str, Any]], events: list[dict[str, Any
             turn += 1
         elif record.get("type") == "step":
             steps.setdefault(turn, []).append((index, record))
-    done = [(index, event) for index, event in enumerate(events) if event.get("kind") == "step_done"]
+    done = [
+        (index, event) for index, event in enumerate(events)
+        if event.get("kind") == "step_done" and not event.get("call_session_id")
+    ]
     if done and all(not isinstance(event.get("turn"), int) for _, event in done):
         groups = [(sum(steps.values(), []), done)]
     else:
@@ -467,7 +559,10 @@ def _include_unvoiced_steps(root: Path, session_id: str, events: list[dict[str, 
         elif record.get("type") == "step" and turn:
             steps.setdefault(turn, []).append(index)
     for number, record_indices in steps.items():
-        done = [(i, e) for i, e in enumerate(events) if e.get("kind") == "step_done" and e.get("turn") == number]
+        done = [
+            (i, e) for i, e in enumerate(events)
+            if e.get("kind") == "step_done" and e.get("turn") == number and not e.get("call_session_id")
+        ]
         if [matches.get(position) for position, _ in done] != record_indices:
             warning = "一部の回答はタイミング記録と対応できず、発言一覧に表示できません。"
             if warning not in warnings:
@@ -479,7 +574,7 @@ def _include_unvoiced_steps(root: Path, session_id: str, events: list[dict[str, 
             candidates = events if len(done) == 1 else events[position + 1:next_done]
             has_text = any(
                 e.get("kind") == "utterance_text" and e.get("turn") == number
-                and e.get("talent_id") == event.get("talent_id")
+                and e.get("talent_id") == event.get("talent_id") and not e.get("call_session_id")
                 for e in candidates
             )
             text = str(record.get("text") or "").strip()
@@ -709,8 +804,11 @@ def _replay_from_session(root: Path, session_id: str, *, base: str) -> dict[str,
         if record.get("type") == "user_input":
             turn += 1
             user_count += 1
-            text = clean_for_speech(str(record.get("text") or ""), strip_backstage=False)
             events.append({"kind": "turn_start", "t": round(cursor, 3), "turn": turn, "estimated": True})
+            raw = str(record.get("text") or "")
+            if org == "assistant_desk" and raw.startswith(_INTERNAL_CALL_SUMMARY):
+                continue
+            text = clean_for_speech(raw, strip_backstage=False)
             utterance(f"u{user_count:02d}_{USER_VOICE_ID}.wav", USER_VOICE_ID, text, text_only=not text)
         elif record.get("type") == "step":
             talent = str(record.get("talent_id") or "")
@@ -738,6 +836,8 @@ def _replay_from_session(root: Path, session_id: str, *, base: str) -> dict[str,
         raise FileNotFoundError("読み上げる会話がセッションにありません")
     events.append({"kind": "end", "t": round(cursor, 3)})
     warnings = ["実際のタイミング記録がないため、会話順と生成音声の長さから再生時刻を作成しています。"]
+    if any(record.get("type") == "secretary_handoff" and record.get("operation") == "call" for record in records):
+        warnings.append("親の開始時刻が記録されていないため、Call 先をこの再生に結合できません。Call 先のセッションを個別に再生してください。")
     if missing_slots:
         warnings.append("役割の記録がない回答は、役割別の声設定を再現できません。")
     if missing_voices:
@@ -784,7 +884,10 @@ def replay_data(root: Path, session_id: str, *, base: str = "", allow_unrecorded
     warnings: list[str] = []
     org_id = meta.get("organization")
     include_user = not isinstance(org_id, str) or not org_id or user_voice_enabled(root, org_id)
+    filled, child_names, child_warnings = _call_timeline_events(root, session_id, filled)
     replay_events = _inject_user_replay(root, session_id, filled, warnings, include_user=include_user)
+    names.update(child_names)
+    warnings.extend(child_warnings)
     if any(e.get("kind") == "speaker_play" for e in events):
         warnings.append("スピーカー再生の時刻は再生処理の開始・終了時刻です。")
     if any(e.get("kind") == "speaker_play" and e.get("failed") for e in events):
@@ -829,9 +932,22 @@ def replay_iframe_html(
     """保存済みセッションの再生ページを、Gradio のファイル配信で wav を読む iframe（srcdoc）にする。"""
     data = replay_data(root, session_id, allow_unrecorded=allow_unrecorded)
     data["base"] = gradio_file_base(replay_audio_dir(root, session_id, data))
+    data["audio_bases"] = _child_audio_bases(root, data["events"])
     data["embedded"] = compact
     data["fit_height"] = not compact
     return _iframe(_render_page(data), 400 if compact else 640)
+
+
+def _child_audio_bases(root: Path, events: list[dict[str, Any]]) -> dict[str, str]:
+    ids = {
+        event["file"].split("::", 1)[0]
+        for event in events
+        if isinstance(event.get("file"), str) and "::" in event["file"]
+    }
+    return {
+        child_id: gradio_file_base(Path(root) / "sessions" / "audio" / child_id)
+        for child_id in ids if _SESSION_ID_RE.fullmatch(child_id)
+    }
 
 
 def gradio_file_base(audio_dir: Path) -> str:
@@ -867,6 +983,18 @@ def timeline_snapshot_bytes(root: Path, session_id: str) -> bytes | None:
         return None
 
 
+def _snapshot_events(data: bytes) -> list[dict[str, Any]]:
+    lines = data.splitlines(keepends=True)
+    if lines and not lines[-1].endswith(b"\n"):
+        try:
+            json.loads(lines[-1])
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            if len(lines) == 1:
+                raise
+            lines.pop()
+    return [json.loads(line) for line in lines if line.strip()]
+
+
 def mount_timeline_route(app: Any, root: Path) -> None:
     """ライブ表示が timeline.jsonl を 1 秒ごとに取る経路。Gradio のファイル配信は使わない。"""
     from starlette.responses import Response
@@ -877,8 +1005,12 @@ def mount_timeline_route(app: Any, root: Path) -> None:
         data = timeline_snapshot_bytes(root, session_id)
         if data is None:
             return Response(status_code=404)
+        try:
+            events, _, _ = _call_timeline_events(root, session_id, _snapshot_events(data))
+        except (ValueError, TypeError, OSError, KeyError) as exc:
+            return Response(f"タイムラインを読み込めません: {exc}", status_code=422)
         return Response(
-            content=data,
+            content="".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events),
             media_type="application/x-ndjson",
             headers={"Cache-Control": "no-store"},
         )
@@ -893,12 +1025,17 @@ def mount_timeline_route(app: Any, root: Path) -> None:
         if data is None:
             return Response(status_code=404)
         try:
-            events = [json.loads(line) for line in data.splitlines() if line.strip()]
+            events = _snapshot_events(data)
+            events, _, _ = _call_timeline_events(root, session_id, events)
             model = playback_model(events)
-        except (ValueError, TypeError, AttributeError) as exc:
+        except (ValueError, TypeError, AttributeError, OSError, KeyError) as exc:
             return Response(f"タイムラインを読み込めません: {exc}", status_code=422)
+        payload = {"events": events, "playback": model}
+        bases = _child_audio_bases(root, events)
+        if bases:
+            payload["audio_bases"] = bases
         return Response(
-            content=json.dumps({"events": events, "playback": model}, ensure_ascii=False),
+            content=json.dumps(payload, ensure_ascii=False),
             media_type="application/json",
             headers={"Cache-Control": "no-store"},
         )

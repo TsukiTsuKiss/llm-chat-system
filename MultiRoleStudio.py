@@ -65,11 +65,15 @@ def print_event(event: EngineEvent, *, use_stream: bool) -> None:
             print(event.payload["text"], end="", flush=True)
     elif event.type == "step_done":
         p = event.payload
+        if p.get("desk_raw_response"):
+            return
         if use_stream:
             print()
         else:
             print(p["text"])
         print(format_step_metrics_line(p))
+    elif event.type == "desk_speech":
+        print(event.payload.get("text") or "")
     elif event.type == "notice":
         print(event.payload.get("text") or "")
     elif event.type == "step_error":
@@ -103,6 +107,16 @@ def drive_interactive_responder(event: EngineEvent) -> str | None:
 def validate_batch_mode(ctx, topic: str | None) -> None:
     if not topic:
         return
+    from studio.desk_session import DESK_ORG, DESK_WORKFLOW
+
+    if ctx.org_id == DESK_ORG and ctx.workflow_id == DESK_WORKFLOW:
+        raise StudioValidationError([
+            StudioError(
+                code="E402",
+                target="--topic",
+                message="秘書デスクは呼び出し前に確認が必要なため、無人実行できません",
+            )
+        ])
     participant_ids = workflow_participating_talent_ids(ctx.org, ctx.slot_bindings)
     if org_has_human_talent(ctx.model_mapping, participant_ids):
         wf_label = ctx.workflow_id or "直接送信"
@@ -231,6 +245,8 @@ def run_batch(args: argparse.Namespace) -> int:
 
 
 def run_interactive(args: argparse.Namespace) -> int:
+    from studio.desk_session import create_session_engine
+
     root = Path(args.root)
     try:
         ctx = load_session_context(args.org, root, workflow_id=args.workflow, mapping_profile=args.mapping)
@@ -239,9 +255,10 @@ def run_interactive(args: argparse.Namespace) -> int:
         return 1
 
     MockAssistant.reset()
-    engine = SessionEngine(ctx)
+    engine = create_session_engine(ctx)
     use_stream = ctx.studio_config.get("stream", True) if args.stream is None else args.stream
     voice = create_voice_reader(args, ctx)
+    voice_stack: list[VoiceReader | None] = []
 
     print("MultiRoleStudio 対話モード（終了: q）")
     while True:
@@ -263,6 +280,20 @@ def run_interactive(args: argparse.Namespace) -> int:
         event = next(gen)
         while True:
             print_event(event, use_stream=use_stream)
+            if event.type == "desk_voice_enter" and voice_requested(args):
+                if voice:
+                    voice.drain()
+                if event.payload["operation"] == "call":
+                    voice_stack.append(voice)
+                elif voice:
+                    voice.close()
+                voice = create_voice_reader(args, event.payload["context"])
+                if voice:
+                    voice.begin_session(event.payload["session_id"])
+            elif event.type == "desk_voice_exit" and voice_stack:
+                if voice:
+                    voice.close()
+                voice = voice_stack.pop()
             if voice:
                 voice.handle(event)
             if event.type in ("await_text", "await_choice"):
@@ -285,6 +316,9 @@ def run_interactive(args: argparse.Namespace) -> int:
         print_event(end_event, use_stream=use_stream)
     if voice:
         voice.close()
+    for saved in voice_stack:
+        if saved:
+            saved.close()
     return 0
 
 

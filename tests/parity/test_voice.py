@@ -2072,6 +2072,45 @@ def test_continuous_replay_skips_same_silence_in_browser_and_terminal():
             browser.close()
 
 
+def test_live_timeline_warns_when_only_raw_fallback_is_available():
+    from playwright.sync_api import sync_playwright
+    from studio.voice_timeline import _render_page
+
+    executable = Path("/usr/bin/chromium")
+    if not executable.is_file():
+        pytest.skip("システム Chromium がありません")
+    available = {"merged": False, "raw": True}
+
+    def respond(route):
+        merged = "/merged" in route.request.url
+        if available["merged" if merged else "raw"]:
+            route.fulfill(status=200, body='{"kind":"step_start","t":0,"talent_id":"test"}\n',
+                          headers={"Access-Control-Allow-Origin": "*"})
+        else:
+            route.fulfill(status=404, headers={"Access-Control-Allow-Origin": "*"})
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, executable_path=str(executable))
+        try:
+            page = browser.new_page()
+            page.route("http://example.test/**", respond)
+            page.set_content(_render_page({
+                "live": True, "timeline_url": "http://example.test/merged",
+                "base": "http://example.test/raw/",
+            }))
+            page.evaluate("refresh()")
+            assert "Call 先が表示されない" in page.locator("#warning").inner_text()
+            available["merged"] = True
+            page.evaluate("refresh()")
+            assert page.locator("#warning").inner_text() == ""
+            available["merged"] = False
+            available["raw"] = False
+            page.evaluate("refresh()")
+            assert "タイムラインを取得できません" in page.locator("#warning").inner_text()
+        finally:
+            browser.close()
+
+
 def test_live_replay_uses_snapshot_and_reports_fetch_failure(tmp_path: Path):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -3138,6 +3177,76 @@ def test_chat_replay_waits_for_user_audio_then_includes_it(tmp_path: Path):
     assert shown["visible"] is True
     assert "u01_user.wav" in shown["value"]
     assert "議題はこれです" in shown["value"]
+
+
+def test_chat_replay_shows_regeneration_timeline(tmp_path: Path):
+    from studio.voice_timeline import RegenerationTimeline, register_regeneration_timeline, unregister_regeneration_timeline
+    from studio.web_ui import WebSession, live_timing_update
+
+    sessions = tmp_path / "sessions"
+    audio = sessions / "audio" / "old"
+    audio.mkdir(parents=True)
+    (sessions / "old.jsonl").write_text(
+        json.dumps({"type": "session_meta", "organization": "org", "talents": {"a": "話者"}}) + "\n",
+        encoding="utf-8",
+    )
+    (audio / "timeline.jsonl").write_text('{"kind":"turn_start","t":0,"turn":1}\n', encoding="utf-8")
+    progress = RegenerationTimeline()
+    token = register_regeneration_timeline(progress)
+    try:
+        session = WebSession(root=tmp_path, replay_session_id="old", replay_audio_ready=False,
+                             replay_regeneration_token=token)
+        update = live_timing_update(session)
+        assert update["visible"] is True
+        assert f"/studio/regeneration/{token}/timeline.jsonl" in update["value"]
+    finally:
+        unregister_regeneration_timeline(token)
+
+
+def test_call_replay_keeps_child_audio_distinct_and_skips_internal_request(tmp_path: Path):
+    from studio.voice_timeline import replay_audio_file, replay_data
+
+    sessions = tmp_path / "sessions"
+    audio = sessions / "audio"
+    parent = [
+        {"type": "session_meta", "organization": "assistant_desk"},
+        {"type": "user_input", "text": "相談"},
+        {"type": "secretary_handoff", "operation": "call", "child_session_id": "c1"},
+        {"type": "secretary_handoff", "operation": "call", "child_session_id": "c2"},
+        {"type": "user_input", "text": "呼び出し先からの結果を、利用者の依頼に沿って整理してください。\n\n長い結果"},
+    ]
+    for session_id, start in (("parent", 100), ("c1", 101), ("c2", 103)):
+        directory = audio / session_id
+        directory.mkdir(parents=True)
+        (directory / "timeline_meta.json").write_text(json.dumps({"started_at": start}), encoding="utf-8")
+        if session_id == "parent":
+            records = parent
+            events = [{"kind": "turn_start", "t": 0, "turn": 1},
+                      {"kind": "turn_start", "t": 5, "turn": 2}]
+        else:
+            records = [{"type": "session_meta", "organization": "solo", "talents": {"a": "話者"}}]
+            events = [
+                {"kind": "utterance_text", "t": 0, "file": "01_a.wav", "talent_id": "a", "text": session_id},
+                {"kind": "utterance", "t": 0, "file": "01_a.wav", "duration": 1},
+                {"kind": "play_start", "t": 0, "file": "01_a.wav", "duration": 1},
+                {"kind": "play_stop", "t": 1, "file": "01_a.wav"},
+                {"kind": "end", "t": 1},
+            ]
+            (directory / "01_a.wav").write_bytes(_wav(b"\x01\x00" * 24000))
+        (sessions / f"{session_id}.jsonl").write_text(
+            "\n".join(json.dumps(record, ensure_ascii=False) for record in records) + "\n", encoding="utf-8"
+        )
+        (directory / "timeline.jsonl").write_text(
+            "\n".join(json.dumps(event, ensure_ascii=False) for event in events) + "\n", encoding="utf-8"
+        )
+    data = replay_data(tmp_path, "parent")
+    scripts = [event for event in data["events"] if event["kind"] == "utterance_text"]
+    assert {event["file"] for event in scripts if event.get("call_session_id")} == {
+        "c1::01_a.wav", "c2::01_a.wav",
+    }
+    assert not any("長い結果" in event["text"] for event in scripts)
+    assert [play["file"] for play in data["playback"]["plays"]] == ["c1::01_a.wav", "c2::01_a.wav"]
+    assert replay_audio_file(audio / "parent", "c1::01_a.wav") != replay_audio_file(audio / "parent", "c2::01_a.wav")
 
 
 def test_reading_ui_is_hidden_while_timing_replay_is_shown(tmp_path: Path):

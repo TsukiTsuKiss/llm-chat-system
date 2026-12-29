@@ -1,6 +1,6 @@
 {
   "name": "戦略策定",
-  "description": "フレームワーク構築、データ検証、実行可能な戦略と実行計画の作成",
+  "description": "フレームワーク構築、データ検証、戦略と実行計画を、各担当が簡潔にまとめる",
   "slots": {
     "strategy_consultant": { "description": "戦略フレームワークを構築する担当", "count": "1" },
     "data_analyst": { "description": "データに基づき検証する担当", "count": "1" },
@@ -11,10 +11,10 @@
     {
       "type": "serial",
       "steps": [
-        { "slot": "strategy_consultant", "action": "戦略フレームワークの構築" },
-        { "slot": "data_analyst", "action": "データに基づく検証" },
-        { "slot": "strategic_planner", "action": "実行可能な戦略の策定" },
-        { "slot": "project_manager", "action": "戦略実行計画の作成" }
+        { "slot": "strategy_consultant", "action": "戦略フレームワークを構築し、最も重要な課題と選択肢を示す。発言全体を250文字程度、要点は最大3つに絞る。読み上げやすい短い文章にし、長い前置きや詳細な表は省く" },
+        { "slot": "data_analyst", "action": "前の提案をデータに基づいて検証し、重要な根拠とリスクを示す。データが不足する場合は推測を事実として扱わず、未確認と伝える。発言全体を250文字程度、要点は最大3つに絞る。前の発言の繰り返しや詳細な表は省く" },
+        { "slot": "strategic_planner", "action": "これまでの検討を踏まえて、実行可能な戦略とその理由を示す。発言全体を250文字程度、要点は最大3つに絞る。前の発言の繰り返しや詳細な表は省く" },
+        { "slot": "project_manager", "action": "戦略の実行計画をまとめ、次の行動と担当・期限を示す。決まっていない担当や期限は未定とする。発言全体を250文字程度、要点は最大3つに絞る。前の発言の繰り返しや詳細な表は省く" }
       ]
     }
   ]

@@ -126,7 +126,13 @@ if (DATA.fit_height && window.frameElement) {
 $("meta").textContent = [DATA.title, DATA.session_id].filter(Boolean).join("  ");
 $("warning").textContent = (DATA.warnings || []).join(" ");
 
-const talentOf = (file) => file.replace(/^(?:u)?\d+_/, "").replace(/\.wav$/, "");
+const talentOf = (file) => file.replace(/^.*::/, "").replace(/^(?:u)?\d+_/, "").replace(/\.wav$/, "");
+const audioUrl = (file) => {
+  const index = file.indexOf("::");
+  if (index < 0) return BASE + file;
+  const session = file.slice(0, index);
+  return ((DATA.audio_bases || {})[session] || `../${session}/`) + file.slice(index + 2);
+};
 const hostOf = (url) => { try { return new URL(url).hostname; } catch (_) { return url; } };
 const esc = (s) => s.replace(/[&<>"]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[ch]));
 // 表示名末尾の役割（例: 「けんと（sports）」→「けんと」）を省く。棒には ID を出さない
@@ -165,7 +171,7 @@ function buildModel(events) {
   for (const e of events) if (e.name && e.talent_id) names[e.talent_id] = short(e.name);
   const nameOf = (id) => {
     const n = short(names[id] || "");
-    return n && n !== id ? n : "";
+    return n || id || "";
   };
 
   let horizon = 0;
@@ -199,7 +205,7 @@ function buildModel(events) {
     .map((e) => ({ file: e.file, t: e.t, name: nameOf(e.talent_id), text: (e.unresolved ? "（順序不明）" : "") + e.text }))
     .sort((a, b) => a.t - b.t);
 
-  const engines = [];
+  const engines = DATA.regeneration ? [...new Set(DATA.engines || [])] : [];
   const synth = [];
   const finished = new Set();
   const synthKey = (e) => e.job === undefined ? `${e.engine}@${e.t}` : `job:${e.job}`;
@@ -402,7 +408,7 @@ let model = buildModel(events);
 
 // --- 音声（再生モードのみ） ---
 const audios = {};
-if (!LIVE) for (const p of model.plays) if (!audios[p.file]) audios[p.file] = new Audio(BASE + p.file);
+if (!LIVE) for (const p of model.plays) if (!audios[p.file]) audios[p.file] = new Audio(audioUrl(p.file));
 
 // --- 時計 ---
 const labelsCv = $("labels"), chartCv = $("chart"), chartSpace = $("chart-space"), view = $("view");
@@ -440,7 +446,7 @@ function syncAudio() {
       const pos = (p.offset || 0) + now - p.start;
       if (a._studioPlay !== p) {
         // 再生成の完了前に読み込みに失敗していたら、読み込み直す
-        if (a.error) { a.src = `${BASE}${p.file}?r=${Date.now()}`; a.load(); }
+        if (a.error) { a.src = `${audioUrl(p.file)}?r=${Date.now()}`; a.load(); }
         a.currentTime = pos;
         a.playbackRate = speed();
         a.play().catch(() => {});
@@ -597,7 +603,7 @@ function render() {
     if (lane.led) {
       l.beginPath();
       l.arc(18, midY, 6, 0, Math.PI * 2);
-      l.fillStyle = busy ? "#ff4136" : "#2ecc40";
+      l.fillStyle = busy ? "#ff4136" : DATA.regeneration && !lane.bars.length ? "#64748b" : "#2ecc40";
       l.shadowColor = l.fillStyle;
       l.shadowBlur = 8;
       l.fill();
@@ -719,7 +725,7 @@ function frame(ts) {
 
 async function refresh() {
   if (!LIVE) return;
-  for (const url of TIMELINE_URLS) {
+  for (const [index, url] of TIMELINE_URLS.entries()) {
     try {
       const res = await fetch(`${url}?_=${Date.now()}`, { cache: "no-store" });
       if (!res.ok) continue;
@@ -732,6 +738,10 @@ async function refresh() {
         const elapsed = Number(header);
         if (header !== null && Number.isFinite(elapsed) && elapsed >= 0) anchor = { t: elapsed, at: performance.now() };
         $("warning").textContent = "";
+      } else {
+        $("warning").textContent = index > 0
+          ? "統合タイムラインを取得できません。Call 先が表示されない可能性があります。"
+          : "";
       }
       if (next.length !== events.length) {
         events = next;
@@ -743,7 +753,9 @@ async function refresh() {
       return;
     } catch (_) { /* 次の URL、または次の周期で再試行 */ }
   }
-  if (DATA.regeneration) $("warning").textContent = "音声生成タイムラインを取得できません。再試行します。";
+  $("warning").textContent = DATA.regeneration
+    ? "音声生成タイムラインを取得できません。再試行します。"
+    : "タイムラインを取得できません。再試行します。";
 }
 
 async function poll() {
@@ -775,6 +787,7 @@ async function toReplay() {
     }
     events = snapshot.events;
     DATA.playback = snapshot.playback;
+    DATA.audio_bases = snapshot.audio_bases || DATA.audio_bases;
   } catch (error) {
     $("warning").textContent = `再生を開始できません: ${error.message}`;
     return;
@@ -784,7 +797,7 @@ async function toReplay() {
   document.body.classList.remove("live");
   model = buildModel(events);
   total = model.total;
-  for (const p of model.plays) if (!audios[p.file]) audios[p.file] = new Audio(BASE + p.file);
+  for (const p of model.plays) if (!audios[p.file]) audios[p.file] = new Audio(audioUrl(p.file));
   $("scale").value = "fit";
   view.scrollLeft = 0;
   now = 0;

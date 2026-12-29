@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -152,11 +154,18 @@ def build_replay_messages(
         )
 
     pending_user_text = ""
+    secretary = bool(meta and meta.get("organization") == "assistant_desk")
     for record in records:
         record_type = record.get("type")
+        if record_type == "replay_notice":
+            messages.append({"role": "assistant", "content": f"_{record.get('text') or ''}_"})
+            continue
         if record_type == "user_input":
             pending_user_text = record.get("text") or ""
             display = pending_user_text
+            if secretary and display.startswith("呼び出し先からの結果を、利用者の依頼に沿って整理してください。\n\n"):
+                messages.append({"role": "assistant", "content": f"**秘書への引き継ぎ（内部）**\n\n{display}"})
+                continue
             attachments = record.get("attachments") or []
             if attachments:
                 display = f"{display}\n\n📎 添付: {', '.join(attachments)}"
@@ -167,10 +176,23 @@ def build_replay_messages(
             continue
 
         talent_id = record.get("talent_id") or "?"
-        display_name = talent_names.get(talent_id, talent_id)
+        display_name = record.get("_replay_display_name") or talent_names.get(talent_id, talent_id)
         emoji = emoji_for(talent_id)
         metrics = format_step_metrics_line(record)
         body = record.get("text") or ""
+        if secretary and not record.get("_replay_display_name"):
+            try:
+                proposal = json.loads(body)
+            except json.JSONDecodeError:
+                proposal = None
+            if isinstance(proposal, dict) and proposal.get("operation") in ("call", "jump"):
+                body = (
+                    f"提案: {proposal['operation']} / {proposal.get('organization') or '?'} / "
+                    f"{proposal.get('workflow') or '直接送信'}\n\n"
+                    f"依頼内容: {proposal.get('topic') or ''}\n\n理由: {proposal.get('reason') or ''}"
+                )
+            elif isinstance(proposal, dict) and proposal.get("operation") in ("reply", "clarify"):
+                body = str(proposal.get("message") or "")
         footer = f"\n\n_{metrics}_" if metrics.strip() else ""
         messages.append(
             {
@@ -240,7 +262,28 @@ def load_resumed_session(root: Path, session_id: str) -> ResumedSession:
         for tid, name in (meta.get("talents") or {}).items()
     }
     histories = rebuild_histories(records, talent_names=talent_names)
-    display_records = [meta, *(r for r in records if r.get("type") != "session_meta")]
+    display_records = [meta]
+    for record in records:
+        if record.get("type") == "session_meta":
+            continue
+        display_records.append(record)
+        if record.get("type") != "secretary_handoff" or record.get("operation") != "call":
+            continue
+        child_id = record.get("child_session_id")
+        if not isinstance(child_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", child_id):
+            display_records.append({"type": "replay_notice", "text": "Call 先のセッション ID が不正です。"})
+            continue
+        child = read_jsonl(session_log_path(root, child_id))
+        child_meta = next((r for r in child if r.get("type") == "session_meta"), {})
+        if not child:
+            display_records.append({"type": "replay_notice", "text": f"Call 先 {child_id} の記録がありません。"})
+            continue
+        display_records.append({"type": "replay_notice", "text": f"Call: {record.get('organization')} / {record.get('workflow') or '直接送信'}"})
+        child_names = child_meta.get("talents") or {}
+        display_records.extend(
+            {**step, "_replay_display_name": child_names.get(step.get("talent_id"), step.get("talent_id") or "?")}
+            for step in child if step.get("type") == "step"
+        )
     replay_messages = build_replay_messages(display_records, talent_names=talent_names)
     generation = meta.get("generation")
     saved_settings = {

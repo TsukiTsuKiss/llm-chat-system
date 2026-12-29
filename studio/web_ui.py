@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
 from queue import Queue
-from typing import Generator, Iterator
+from typing import Any, Generator, Iterable, Iterator
 
 import gradio as gr
 
@@ -36,6 +36,7 @@ from studio.voice import (
     AudioRelay,
     AudioSegment,
     VoiceReader,
+    credit_text,
     engine_available,
     engine_monitor,
     load_voice_dictionary,
@@ -47,7 +48,10 @@ from studio.voice import (
     voice_statuses,
 )
 from studio.voice_regen import missing_audio_files, regenerate_audio
-from studio.voice_timeline import live_iframe_html, replay_iframe_html
+from studio.voice_timeline import (
+    RegenerationTimeline, live_iframe_html, regeneration_iframe_html, register_regeneration_timeline,
+    replay_data, replay_iframe_html, unregister_regeneration_timeline,
+)
 from studio.voice_engines import EngineConfigError, expand_engine_spec
 from web_input_utils import normalize_uploaded_files
 
@@ -242,7 +246,6 @@ def _voice_credits(ctx: SessionContext) -> dict[str, str]:
 
 
 def talents_markdown(ctx: SessionContext) -> str:
-    lines = ["**参加人材**", ""]
     voices = _voice_credits(ctx)
     roles: dict[str, list[str]] = {}
     for slot, ids in (getattr(ctx, "slot_bindings", None) or {}).items():
@@ -250,10 +253,22 @@ def talents_markdown(ctx: SessionContext) -> str:
             continue
         for tid in ids:
             roles.setdefault(tid, []).append(slot)
-    for talent_id in ctx.org.get("talent_ids") or []:
-        talent = ctx.talents.get(talent_id, {})
-        name = talent.get("name", talent_id)
-        mapping = ctx.model_mapping.get(talent_id, {})
+    ids = ctx.org.get("talent_ids") or []
+    names = {tid: ctx.talents.get(tid, {}).get("name", tid) for tid in ids}
+    return _participant_markdown(ids, names, ctx.model_mapping, roles, voices)
+
+
+def _participant_markdown(
+    ids: Iterable[str],
+    names: dict[str, str],
+    models: dict[str, dict[str, Any]],
+    roles: dict[str, list[str]],
+    voices: dict[str, str],
+) -> str:
+    lines = ["**参加人材**", ""]
+    for talent_id in ids:
+        name = names.get(talent_id, talent_id)
+        mapping = models.get(talent_id, {})
         assistant = mapping.get("assistant", "?")
         model = mapping.get("model")
         model_part = f" / {model}" if model else ""
@@ -402,10 +417,23 @@ class ChatEventRenderer:
 
         if event.type == "step_done":
             payload = event.payload
+            if payload.get("desk_raw_response"):
+                if self._active_idx is not None:
+                    self.messages.pop(self._active_idx)
+                    self._active_idx = None
+                    self._active_placeholder = ""
+                return None
             metrics = format_step_metrics_line(payload)
             talent_id = payload.get("talent_id", "?")
             display_name = payload.get("display_name") or self._last_display_name.get(talent_id, talent_id)
             self._set_active_body(display_name, talent_id, payload.get("text", ""), metrics=metrics)
+            return None
+
+        if event.type == "desk_speech":
+            payload = event.payload
+            talent_id = payload.get("talent_id", "?")
+            display_name = payload.get("display_name") or self._last_display_name.get(talent_id, talent_id)
+            self._set_active_body(display_name, talent_id, payload.get("text", ""))
             return None
 
         if event.type == "notice":
@@ -474,6 +502,12 @@ class WebSession:
     voice: VoiceReader | None = None
     relay: AudioRelay | None = None
     voice_enabled: bool = False
+    voice_requested: bool = False
+    voice_org: str = ""
+    voice_stack: list[tuple[VoiceReader | None, str, tuple[str, ...] | None, bool | None]] = field(default_factory=list)
+    participant_entry: str = ""
+    called_participants: list[str] = field(default_factory=list)
+    participants_dirty: bool = False
     # None: UI チェックボックス準拠 / True: 読み上げ許可 / False: 読み上げ停止
     director_voice_override: bool | None = None
     published_playing: int | tuple[int | None, float, float] | None = None
@@ -483,6 +517,8 @@ class WebSession:
     replay_session_id: str = ""
     # ユーザー入力の wav など、再生に必要な音声が揃っているか（再開時の再生成待ち）
     replay_audio_ready: bool = True
+    replay_regeneration_token: str = ""
+    replay_regeneration_notice: str = ""
     # reset_chat のたびに増やす。実行中だった古い生成が、新しい画面を上書きしないための印
     epoch: int = 0
     # 読み上げ関連の部品（LED・プレーヤー・止めるボタン）の、最後に送った表示状態
@@ -494,20 +530,89 @@ class WebSession:
 
     def live_chart_shown(self) -> bool:
         return bool(self.published_timing) and not self.published_timing.startswith("replay")
+
+    def add_called_participants(self, ctx: SessionContext) -> None:
+        name = escape(str(ctx.org.get("name") or ctx.org_id))
+        workflow = escape(str((ctx.workflow or {}).get("name") or ctx.workflow_id or "直接送信"))
+        roster = talents_markdown(ctx).removeprefix("**参加人材**\n\n")
+        section = f"**呼び出し先: {name} / {workflow}**\n\n{roster}"
+        if section not in self.called_participants:
+            self.called_participants.append(section)
+            self.participants_dirty = True
+
+    def participants_update(self):
+        if not self.participants_dirty:
+            return gr.update()
+        self.participants_dirty = False
+        return self.participants_markdown()
+
+    def participants_markdown(self) -> str:
+        return "\n\n".join([self.participant_entry, *self.called_participants])
+
+    def restore_called_participants(self, session_id: str) -> None:
+        from studio.session_report import read_jsonl, session_log_path
+        from studio.session_resume import load_effective_records
+
+        for record in load_effective_records(self.root, session_id):
+            if record.get("type") != "secretary_handoff":
+                continue
+            child_id = record.get("child_session_id")
+            if not isinstance(child_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", child_id):
+                self.renderer.add_note("⚠️ 呼び出し先の参加人材を復元できません: セッション ID が不正です。")
+                continue
+            try:
+                child_records = read_jsonl(session_log_path(self.root, child_id))
+            except (OSError, ValueError) as exc:
+                self.renderer.add_note(f"⚠️ 呼び出し先 {child_id} の参加人材を復元できません: {exc}")
+                continue
+            meta = next((item for item in child_records if item.get("type") == "session_meta"), None)
+            if meta is None:
+                self.renderer.add_note(f"⚠️ 呼び出し先 {child_id} の参加人材の記録がありません。")
+                continue
+            names = meta.get("talents") or {}
+            labels = meta.get("voices") or {}
+            engines = meta.get("voice_engines") or {}
+            voices = {tid: credit_text(engines.get(tid), label) for tid, label in labels.items()}
+            try:
+                audio_records = read_jsonl(self.root / "sessions" / "audio" / child_id / "timeline.jsonl")
+            except (OSError, ValueError) as exc:
+                self.renderer.add_note(f"⚠️ 呼び出し先 {child_id} の音声クレジットを復元できません: {exc}")
+                audio_records = []
+            for item in audio_records:
+                talent_id = item.get("talent_id")
+                if item.get("kind") == "utterance_text" and talent_id in names and talent_id not in voices:
+                    voices[talent_id] = credit_text(engines.get(talent_id), "")
+            roster = _participant_markdown(
+                names, names, meta.get("models") or {}, meta.get("roles") or {}, voices,
+            ).removeprefix("**参加人材**\n\n")
+            org = escape(str(meta.get("organization") or record.get("organization") or "?"))
+            workflow = escape(str(meta.get("workflow") or "直接送信"))
+            section = f"**呼び出し先: {org} / {workflow}（記録）**\n\n{roster}"
+            if section not in self.called_participants:
+                self.called_participants.append(section)
+                self.participants_dirty = True
+
     def close_voice(self) -> None:
         voice, relay = self.voice, self.relay
         self.voice = None
         self.voice_enabled = False
+        self.voice_requested = False
         if voice is not None:
             voice.close(wait=False)
+        for saved, _, _, _ in self.voice_stack:
+            if saved is not None:
+                saved.close(wait=False)
+        self.voice_stack.clear()
         if relay is not None:
             relay.clear()
 
-    def configure_voice(self, enabled: bool) -> str:
+    def configure_voice(self, enabled: bool, *, org_id: str | None = None, session_id: str | None = None) -> str:
         """読み上げを有効化し、設定ファイル由来の ENGINE は保存後に更新する。"""
+        self.voice_requested = enabled
         self.voice_enabled = False
         if not enabled:
             return ""
+        org_id = org_id or (self.engine.ctx.org_id if self.engine is not None else self.org_id)
         if self.voicevox_url_from_config:
             try:
                 self.voicevox_url = expand_engine_spec(None, self.root, DEFAULT_BASE_URL)
@@ -520,11 +625,13 @@ class WebSession:
             self.voicevox_url_from_config and tuple(configured) != self.voice_engine_configured
         )
         if reload_engines:
-            mapping = load_voice_mapping(self.root, self.org_id)
+            mapping = load_voice_mapping(self.root, org_id)
             if not mapping:
-                return f"組織 {self.org_id} に声のある人材（人材の voice か voice_mapping.json）がいないため読み上げません"
+                self.voice_enabled = self.relay is not None
+                return f"組織 {org_id} に声のある人材（人材の voice か voice_mapping.json）がいないため読み上げません"
             urls = [url for url in configured if engine_available(url)]
             if not urls:
+                self.voice_enabled = self.relay is not None
                 return f"VOICEVOX ({self.voicevox_url}) に接続できないため読み上げません"
             skipped = [url for url in configured if url not in urls]
             if skipped:
@@ -533,10 +640,10 @@ class WebSession:
             monitor.start()
 
             if self.voice is None:
-                relay = AudioRelay()
+                relay = self.relay or AudioRelay()
 
                 def push_segment(segment: AudioSegment) -> None:
-                    relay.push(segment, voice.tags.get(segment.path))
+                    relay.push(segment, voice.tags.get(segment.path), timeline=voice.timeline)
 
                 def finish_utterance(path: Path) -> None:
                     voice.tags.pop(path, None)
@@ -546,8 +653,8 @@ class WebSession:
                     mapping,
                     base_url=urls,
                     play=False,
-                    dictionary=load_voice_dictionary(self.root, self.org_id),
-                    roles=load_voice_roles(self.root, self.org_id),
+                    dictionary=load_voice_dictionary(self.root, org_id),
+                    roles=load_voice_roles(self.root, org_id),
                     on_utterance=finish_utterance,
                     on_segment=push_segment,
                     monitor=monitor,
@@ -558,13 +665,16 @@ class WebSession:
                 self.voice = voice
                 self.relay = relay
                 relay.timeline = voice.timeline
-                if state is not None and state.logger is not None:
+                if session_id:
+                    self.voice.begin_session(session_id)
+                elif state is not None and state.logger is not None:
                     self.voice.begin_session(state.logger.session_id)
             else:
                 self.voice.update_engine_urls(urls, standby=skipped, monitor=monitor)
             self.voice_engine_configured = tuple(configured)
+            self.voice_org = org_id
         self.voice_enabled = self.director_voice_override is not False
-        silent = silent_talents_note(self.root, self.org_id)
+        silent = silent_talents_note(self.root, org_id)
         if silent:
             note = (note + "\n" if note else "") + silent
         if self.director_voice_override is False:
@@ -610,9 +720,36 @@ class WebSession:
         self.renderer.add_note(f"ディレクター指示で読み上げを {state_text} に切替えました")
 
     def feed_voice(self, event: EngineEvent) -> None:
+        if event.type == "desk_voice_enter" and self.voice_requested:
+            if self.voice is not None:
+                self.voice.drain()
+            operation = event.payload["operation"]
+            if operation == "call":
+                self.voice_stack.append((self.voice, self.voice_org, self.voice_engine_configured, self.director_voice_override))
+            elif self.voice is not None:
+                self.voice.close()
+            self.voice = None
+            self.voice_engine_configured = None
+            self.director_voice_override = None
+            note = self.configure_voice(True, org_id=event.payload["context"].org_id, session_id=event.payload["session_id"])
+            if note:
+                self.renderer.add_note(f"⚠️ {note}")
+            return
+        if event.type == "desk_voice_exit" and self.voice_stack:
+            saved = self.voice_stack[-1]
+            if self.voice is not None:
+                self.voice.close()
+            if not self.voice_stack or self.voice_stack[-1] is not saved:
+                return
+            self.voice, self.voice_org, self.voice_engine_configured, self.director_voice_override = saved
+            self.voice_enabled = self.voice_requested and self.director_voice_override is not False
+            if self.relay is not None and self.voice is not None:
+                self.relay.timeline = self.voice.timeline
+            self.voice_stack.pop()
+            return
         self._apply_director_voice_switch(event)
         if self.voice is not None and (self.voice_enabled or event.type == "turn_start"):
-            tag = self.renderer.last_done_idx if event.type == "step_done" else None
+            tag = self.renderer.last_done_idx if event.type in ("step_done", "desk_speech") else None
             self.voice.handle(event, tag)
             if event.type == "step_start" and self.stream and self.voice_enabled:
                 self.voice.begin_stream_speech(event.payload["talent_id"])
@@ -645,6 +782,8 @@ class WebSession:
         self.director_voice_override = None
         self.replay_session_id = ""
         self.replay_audio_ready = True
+        self.replay_regeneration_token = ""
+        self.replay_regeneration_notice = ""
         self.published_timing = ""
         self.published_playing = None
         self.reading_ui_shown = None
@@ -652,6 +791,9 @@ class WebSession:
         self.pending = None
         self.renderer = ChatEventRenderer()
         self.logged_ui_settings = {}
+        self.participant_entry = ""
+        self.called_participants.clear()
+        self.participants_dirty = False
         return summary
 
     def save_ui_settings(self) -> None:
@@ -683,8 +825,12 @@ class WebSession:
         self.reset_chat()
         ctx = self.load_context(org_id, workflow_value)
         MockAssistant.reset()
-        self.engine = SessionEngine(ctx)
+        from studio.desk_session import create_session_engine
+
+        self.engine = create_session_engine(ctx)
         self._attach_stream_speech(self.engine)
+        self.participant_entry = talents_markdown(ctx)
+        self.participants_dirty = True
         self.org_id = org_id
         self.workflow_id = workflow_id
         self.stream = stream
@@ -737,8 +883,12 @@ class WebSession:
                 ),
             }
         )
-        self.engine = SessionEngine(ctx)
+        from studio.desk_session import create_session_engine
+
+        self.engine = create_session_engine(ctx)
         self._attach_stream_speech(self.engine)
+        self.participant_entry = talents_markdown(ctx)
+        self.restore_called_participants(resumed.parent_session_id)
         self.engine.state = EngineState(
             ctx=ctx,
             logger=None,
@@ -757,15 +907,26 @@ class WebSession:
 
 
 def _regenerate_quietly(
-    root: Path, session_id: str, urls: list[str], web: WebSession | None = None
+    root: Path, session_id: str, urls: list[str], web: WebSession | None = None,
+    progress: RegenerationTimeline | None = None, token: str = "",
 ) -> None:
+    notice = ""
     try:
-        regenerate_audio(root, session_id, urls=urls)
+        result = regenerate_audio(root, session_id, urls=urls, progress=progress)
+        if result.failed or result.log_error:
+            notice = result.message
     except Exception as exc:
-        print(f"[voice] 音声の再生成に失敗しました: {exc}", file=sys.stderr)
+        notice = f"音声の再生成に失敗しました: {exc}"
+        print(f"[voice] {notice}", file=sys.stderr)
     finally:
-        if web is not None and web.replay_session_id == session_id:
+        if token:
+            unregister_regeneration_timeline(token)
+        if web is not None and web.replay_session_id == session_id and (
+            not token or web.replay_regeneration_token == token
+        ):
             web.replay_audio_ready = True
+            web.replay_regeneration_token = ""
+            web.replay_regeneration_notice = notice
             web.published_timing = ""
 
 
@@ -821,13 +982,16 @@ def apply_session_resume(
     missing = missing_audio_files(web.root, session_id)
     web.replay_audio_ready = not missing
     if missing:
+        progress = RegenerationTimeline()
+        token = register_regeneration_timeline(progress)
+        web.replay_regeneration_token = token
         threading.Thread(
             target=_regenerate_quietly,
-            args=(web.root, session_id, parse_voicevox_urls(web.voicevox_url), web),
+            args=(web.root, session_id, parse_voicevox_urls(web.voicevox_url), web, progress, token),
             daemon=True,
         ).start()
     choices, wf_value = workflow_dropdown_for_org(web.root, resumed.org_id, workflow_value)
-    talents = load_org_panel(web.root, resumed.org_id, wf_value, web.mapping_profile)[0]
+    talents = web.participants_update() if web.participants_dirty else web.participant_entry
     status = (
         f"再開 `{resumed.parent_session_id}` — "
         "メッセージを送ると分岐セッションを開始します"
@@ -982,6 +1146,10 @@ def process_events(
             return
         if session.ui_settings:
             session.save_ui_settings()
+        if event.type == "desk_voice_enter":
+            session.add_called_participants(event.payload["context"])
+        if event.type == "desk_jump":
+            session.logged_ui_settings = {}
         pending_kind = session.renderer.apply(event)
         session.feed_voice(event)
         if pending_kind:
@@ -1119,6 +1287,10 @@ def handle_chat_submit(
     images = [path for path in paths if path.suffix.lower() in IMAGE_SUFFIXES]
 
     if session.pending is not None:
+        if session.pending.event.payload.get("desk_confirmation") and paths:
+            yield (session.renderer.copy_messages(), "呼び出しの確認時には添付できません。依頼内容を入力してください。",
+                   False, "回答を入力…", False)
+            return
         if images:
             yield (session.renderer.copy_messages(), "画像は会議の回答待ち中には添付できません。次のメッセージで送信してください。",
                    False, "メッセージを入力…", False)
@@ -1328,7 +1500,9 @@ def voice_tick_update(session: WebSession, show: bool, voice_on: bool, led_state
 
 def live_timing_update(session: WebSession, show: bool = True):
     """送信ボタン下のチャート。読み上げ中はライブ、再開したセッションに記録があれば再生を出す。show=False で隠す。"""
-    timeline = session.voice.timeline if session.voice is not None and session.voice_enabled else None
+    parent_voice = session.voice_stack[0][0] if session.voice_stack else None
+    active_voice = parent_voice or (session.voice if session.voice_enabled else None)
+    timeline = active_voice.timeline if active_voice is not None else None
     key = (timeline.session_id or "") if timeline is not None else ""
     replay_id = session.replay_session_id
     if not key and replay_id and (session.root / "sessions" / "audio" / replay_id / "timeline.jsonl").is_file():
@@ -1341,6 +1515,14 @@ def live_timing_update(session: WebSession, show: bool = True):
     if not key:
         return gr.update(value="", visible=False)
     if key.startswith("replay-wait:"):
+        if session.replay_regeneration_token:
+            names = replay_data(session.root, replay_id)["names"]
+            return gr.update(
+                value=regeneration_iframe_html(
+                    session.replay_regeneration_token, parse_voicevox_urls(session.voicevox_url), names
+                ),
+                visible=True,
+            )
         return gr.update(
             value=(
                 '<div style="padding:12px 16px;color:#c3cad8;background:#161b26;'
@@ -1351,7 +1533,11 @@ def live_timing_update(session: WebSession, show: bool = True):
         )
     if key.startswith("replay:"):
         try:
-            return gr.update(value=replay_iframe_html(session.root, replay_id, compact=True), visible=True)
+            notice = (
+                f'<div role="alert">⚠️ {escape(session.replay_regeneration_notice)}</div>'
+                if session.replay_regeneration_notice else ""
+            )
+            return gr.update(value=notice + replay_iframe_html(session.root, replay_id, compact=True), visible=True)
         except FileNotFoundError:
             return gr.update(value="", visible=False)
     if timeline is None or timeline.out_dir is None:

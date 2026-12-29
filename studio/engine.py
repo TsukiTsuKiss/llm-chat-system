@@ -57,6 +57,7 @@ class EngineState:
     follow_up_ready: bool = False
     follow_up_context: list[tuple[str, str]] = field(default_factory=list)
     turn_had_error: bool = False
+    prompt_context: str = ""
 
 
 @dataclass
@@ -132,6 +133,7 @@ class SessionEngine:
         no_user_context: bool = False,
         no_user_context_rag: bool = False,
         web_search: bool = False,
+        prompt_context: str = "",
     ) -> Iterator[EngineEvent]:
         studio_config = self.ctx.studio_config
         use_stream = studio_config.get("stream", True) if stream is None else stream
@@ -181,6 +183,7 @@ class SessionEngine:
         state = self.state
         assert state is not None
         state.web_search_enabled = web_search
+        state.prompt_context = prompt_context
 
         if not state.started:
             if state.logger is None:
@@ -308,16 +311,18 @@ class SessionEngine:
             attachment_context=state.attachment_context,
             prior_responses=prior_responses,
         )
-        if not state.follow_up_ready:
-            return history_message, history_message
-        message = build_user_message(
-            user_text,
-            action=action,
-            attachment_context=state.attachment_context,
-            prior_responses=[*state.follow_up_context, *(prior_responses or [])],
-        )
-        if not (state.web_search_enabled and self.ctx.model_mapping.get(talent_id, {}).get("web_search")):
+        message = history_message
+        if state.follow_up_ready:
+            message = build_user_message(
+                user_text,
+                action=action,
+                attachment_context=state.attachment_context,
+                prior_responses=[*state.follow_up_context, *(prior_responses or [])],
+            )
+        if state.follow_up_ready and not (state.web_search_enabled and self.ctx.model_mapping.get(talent_id, {}).get("web_search")):
             message += "\n\n【ウェブ検索】この発言ではウェブ検索を利用できません。検索したと主張しないでください。"
+        if state.prompt_context:
+            message += "\n\n" + state.prompt_context
         return message, history_message
 
     def _roster(self) -> list[tuple[str, str]]:

@@ -27,7 +27,8 @@ from studio.voice import DEFAULT_BASE_URL, VoiceReader, _find_player, parse_voic
 from studio.voice_engines import EngineConfigError, expand_engine_spec
 from studio.voice_regen import missing_audio_files, regenerate_audio
 from studio.voice_timeline import (
-    TIMELINE_FILE, RegenerationTimeline, jump_utterance, playback_model, replay_audio_dir, replay_data, skip_silence,
+    TIMELINE_FILE, RegenerationTimeline, _INTERNAL_CALL_SUMMARY, jump_utterance, playback_model, replay_audio_dir,
+    replay_audio_file, replay_data, skip_silence,
 )
 
 if TYPE_CHECKING:
@@ -92,12 +93,7 @@ def _number(value: Any, default: float = 0.0) -> float:
 
 
 def _audio_path(audio_dir: Path, filename: str) -> Path:
-    if not filename or Path(filename).name != filename or not filename.endswith(".wav"):
-        raise ValueError(f"不正な音声ファイル名: {filename!r}")
-    path = (audio_dir / filename).resolve()
-    if path.parent != audio_dir.resolve():
-        raise ValueError(f"音声ファイルがセッション外を指しています: {filename}")
-    return path
+    return replay_audio_file(audio_dir, filename).resolve()
 
 
 def _transcript(records: list[dict[str, Any]], names: dict[str, str]) -> list[ReplayText]:
@@ -159,7 +155,11 @@ def load_replay(root: Path, session_id: str) -> ReplayPlan:
     texts: list[ReplayText] = []
     voice_names: dict[str, str] = {}
     step_texts: dict[str, list[tuple[float, Any, int]]] = {}
-    used_users: set[int] = set()
+    used_users: set[int] = {
+        index for index, record in enumerate(users)
+        if meta.get("organization") == "assistant_desk"
+        and str(record.get("text") or "").startswith(_INTERNAL_CALL_SUMMARY)
+    }
     used_steps: set[int] = set()
     starts: dict[str, list[tuple[float, str]]] = {}
     spans: list[ReplaySpan] = []
@@ -196,6 +196,9 @@ def load_replay(root: Path, session_id: str) -> ReplayPlan:
                     text += "\n添付: " + ", ".join(map(str, attachments))
                 texts.append(ReplayText(stamp, "あなた", text, str(event.get("file") or "")))
                 used_users.add(index)
+        elif kind == "utterance_text" and event.get("call_session_id"):
+            texts.append(ReplayText(stamp, voice_name(tid, stamp), str(event.get("text") or ""),
+                                    str(event.get("file") or "")))
         elif kind == "step_start":
             starts.setdefault(tid, []).append((stamp, name))
         elif kind == "step_done":
@@ -217,11 +220,12 @@ def load_replay(root: Path, session_id: str) -> ReplayPlan:
             if engine not in engines:
                 engines.append(engine)
             filename = str(event.get("file") or "")
-            talent = filename.removesuffix(".wav").partition("_")[2]
+            talent = filename.split("::")[-1].removesuffix(".wav").partition("_")[2]
             spans.append(ReplaySpan(engine, voice_name(talent, stamp), stamp, _number(event.get("end"), stamp)))
 
     if len(used_users) != len(users) or len(used_steps) != len(steps):
-        texts = _transcript(records, names)
+        called_texts = [text for text in texts if "::" in text.file]
+        texts = [*_transcript(records, names), *called_texts]
         warnings.append(
             "会話と時刻を対応できないため会話を一括表示し、再生中の回答は強調できません。"
             "音声・タイムラインは記録に沿って再生します。"
@@ -247,7 +251,7 @@ def load_replay(root: Path, session_id: str) -> ReplayPlan:
     plays = [
         ReplayPlay(
             play["start"], play["end"], play["file"], play["offset"],
-            voice_name(play["file"].removesuffix(".wav").partition("_")[2], play["start"]),
+            voice_name(play["file"].split("::")[-1].removesuffix(".wav").partition("_")[2], play["start"]),
         )
         for play in playback["plays"]
     ]
@@ -519,7 +523,7 @@ def _regeneration_timeline(
         engine = event["engine"]
         if engine not in timeline.engines:
             timeline.engines[engine] = len(timeline.engines) + 1
-        tid = event["file"].removesuffix(".wav").partition("_")[2]
+        tid = event["file"].split("::")[-1].removesuffix(".wav").partition("_")[2]
         lane = f"合成{timeline.engines[engine]}"
         key = str(event["job"])
         timeline.start(key, lane, names.get(tid, tid), progress.started + event["t"])

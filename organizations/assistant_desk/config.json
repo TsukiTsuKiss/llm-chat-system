@@ -1,0 +1,17 @@
+{
+  "name": "秘書デスク",
+  "mission": "利用者の依頼を整理し、適切な組織との橋渡しをする",
+  "talent_ids": ["tsumugi"],
+  "default_workflow": "assistant_route",
+  "workflow_bindings": {
+    "assistant_route": {
+      "assistant": ["tsumugi"]
+    }
+  },
+  "role_directives": {
+    "assistant": [
+      "依頼の意図が不明なときは確認する",
+      "ユーザーの承認前に組織を呼び出したり、実行したと主張したりしない"
+    ]
+  }
+}

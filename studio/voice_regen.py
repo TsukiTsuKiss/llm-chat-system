@@ -107,9 +107,24 @@ def regenerate_audio(
         return result
 
     organization = data.get("organization") or ""
-    mapping = voice.load_voice_mapping(root, organization) if organization else {}
-    roles = voice.load_voice_roles(root, organization) if organization else {}
-    dictionary = voice.load_voice_dictionary(root, organization)
+    from studio.session_report import read_session_meta, session_log_path
+
+    configurations: dict[str, tuple[dict, dict, dict]] = {}
+
+    def voice_configuration(file: str) -> tuple[dict, dict, dict]:
+        replay_audio_file(audio_dir, file)
+        source = file.split("::", 1)[0] if "::" in file else session_id
+        if source not in configurations:
+            meta = read_session_meta(session_log_path(root, source)) or {}
+            org = meta.get("organization") or (organization if source == session_id else "")
+            if not org:
+                raise ValueError(f"音声の組織を特定できません: {source}")
+            configurations[source] = (
+                voice.load_voice_mapping(root, org),
+                voice.load_voice_roles(root, org),
+                voice.load_voice_dictionary(root, org),
+            )
+        return configurations[source]
     names = voice.engine_names_by_url(root)
     rates = voice.engine_seconds_per_char(root, engines, names)
     engine_pool = voice.EnginePool(engines, rates)
@@ -152,6 +167,7 @@ def regenerate_audio(
     for event in targets:
         if cancel is not None and cancel.is_set():
             break
+        mapping, roles, dictionary = voice_configuration(event["file"])
         if event.get("talent_id") == voice.USER_VOICE_ID:
             entry = voice.user_voice_entry(mapping)
         else:
