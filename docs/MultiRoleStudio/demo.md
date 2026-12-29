@@ -68,6 +68,9 @@ python demo/make_demo.py --record ../demo_out --size 1920x1300 \
 # シーンを指定する
 python demo/make_demo.py --scenes chat,session
 
+# 放送後の深掘り質問も見せる
+python demo/make_demo.py --scenes chat --workflow broadcast_news_follow_up
+
 # 費用ゼロの通し確認（LLM を mock に置き換える）
 python demo/make_demo.py --mock --no-voice --headless
 
@@ -91,7 +94,7 @@ python demo/make_demo.py --wait --size 1920x1300
 
 | シーン | 内容 |
 |---|---|
-| `chat` | 番組のワークフローを、ウェブ検索と読み上げ付きで実行（ライブのタイムライン） |
+| `chat` | 番組のワークフローを、ウェブ検索と読み上げ付きで実行（ライブのタイムライン）。`broadcast_news_follow_up` を選ぶと放送後に質問を続ける |
 | `session` | セッションのレポートとフロー図（Mermaid）、エクスポート、議事録、sandbox、タイミング再生と音声作り直し中の合成タイムライン |
 | `voice` | 読みの点検（誤読候補を探し、辞書に本登録） |
 | `context` | ユーザーコンテキスト、RAG、ウェブ検索、ファイル添付 |

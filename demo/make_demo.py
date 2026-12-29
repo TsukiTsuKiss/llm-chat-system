@@ -394,7 +394,7 @@ def scene_chat(d: Demo, args) -> None:
     d.type_text(box, args.topic)
     d.wait(0.8)
     sent_from = chat_message_count(d)
-    is_digest = args.org == DEMO_ORG and args.workflow == DEMO_WORKFLOW
+    is_digest = args.org == DEMO_ORG and args.workflow in (DEMO_WORKFLOW, "broadcast_news_follow_up")
     if not is_digest:
         d.marks["voice_start"] = time.time()  # 読み上げセッションの開始時刻（--record の声の位置合わせ）
     page.get_by_role("button", name="送信", exact=True).click()
@@ -411,6 +411,14 @@ def scene_chat(d: Demo, args) -> None:
         d.caption("ストリーミング ON では回答中に音声を先行合成し、回答後に再生します", 3.0)
         d.caption("タイムラインには音声区切りごとに話者名を表示します", 2.0)
         wait_reading_done(d)
+    if args.org == DEMO_ORG and args.workflow == "broadcast_news_follow_up":
+        d.caption("放送後は同じセッションでニュースの深掘りを質問できます", 2.5)
+        d.type_text(box, "3件目のニュースの背景を詳しく教えてください")
+        sent_from = chat_message_count(d)
+        page.get_by_role("button", name="送信", exact=True).click()
+        wait_chat_idle(d, sent_from)
+        if not args.no_voice:
+            wait_reading_done(d)
     # 以降のシーンで不要な検索が走らないように戻す
     page.get_by_label("ウェブ検索").uncheck()
     d.caption("", 0.1)

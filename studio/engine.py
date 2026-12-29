@@ -54,6 +54,9 @@ class EngineState:
     started: bool = False
     session_wall_start: float = 0.0
     parent_session_id: str | None = None
+    follow_up_ready: bool = False
+    follow_up_context: list[tuple[str, str]] = field(default_factory=list)
+    turn_had_error: bool = False
 
 
 @dataclass
@@ -239,11 +242,14 @@ class SessionEngine:
         yield EngineEvent("turn_start", {"turn": state.turn_number})
 
         workflow, bindings = self._resolve_workflow()
+        follow_up = bool(workflow.get("follow_up_phases"))
+        phases = workflow["follow_up_phases"] if follow_up and state.follow_up_ready else workflow.get("phases") or []
+        turn_workflow = {**workflow, "phases": phases}
         quota_blocked = False
         for check in checks_for_session(
             self.ctx.root,
             self.ctx.assistants,
-            workflow,
+            turn_workflow,
             bindings,
             self.ctx.model_mapping,
         ):
@@ -255,28 +261,64 @@ class SessionEngine:
             return
 
         turn_prior: list[tuple[str, str]] = []
+        state.turn_had_error = False
 
         yield from self._run_phases(
-            workflow.get("phases") or [],
+            phases,
             state,
             user_text,
             bindings,
             turn_prior,
         )
 
-        state.logger.log_state_snapshot(
-            {
-                "step_number": state.step_number,
-                "workflow": self.ctx.workflow_id,
-                "talent_ids": list(self.ctx.org.get("talent_ids") or []),
-            }
-        )
+        if follow_up and not state.follow_up_ready:
+            if state.turn_had_error or not turn_prior:
+                yield EngineEvent("notice", {"text": "初回の処理が完了しなかったため、次の入力では初回からやり直します。"})
+            else:
+                state.follow_up_context = [("元の依頼", user_text), *turn_prior]
+                state.follow_up_ready = True
+
+        snapshot: dict[str, Any] = {
+            "step_number": state.step_number,
+            "workflow": self.ctx.workflow_id,
+            "talent_ids": list(self.ctx.org.get("talent_ids") or []),
+        }
+        if follow_up:
+            snapshot["follow_up_ready"] = state.follow_up_ready
+            snapshot["follow_up_context"] = state.follow_up_context
+        state.logger.log_state_snapshot(snapshot)
 
     def _resolve_workflow(self) -> tuple[dict[str, Any], dict[str, list[str]]]:
         if self.ctx.workflow_id and self.ctx.workflow and self.ctx.slot_bindings:
             return self.ctx.workflow, self.ctx.slot_bindings
         talent_ids = list(self.ctx.org.get("talent_ids") or [])
         return build_direct_workflow(talent_ids), build_direct_bindings(talent_ids)
+
+    def _step_messages(
+        self,
+        state: EngineState,
+        user_text: str,
+        action: str,
+        talent_id: str,
+        prior_responses: list[tuple[str, str]] | None,
+    ) -> tuple[str, str]:
+        history_message = build_user_message(
+            user_text,
+            action=action,
+            attachment_context=state.attachment_context,
+            prior_responses=prior_responses,
+        )
+        if not state.follow_up_ready:
+            return history_message, history_message
+        message = build_user_message(
+            user_text,
+            action=action,
+            attachment_context=state.attachment_context,
+            prior_responses=[*state.follow_up_context, *(prior_responses or [])],
+        )
+        if not (state.web_search_enabled and self.ctx.model_mapping.get(talent_id, {}).get("web_search")):
+            message += "\n\n【ウェブ検索】この発言ではウェブ検索を利用できません。検索したと主張しないでください。"
+        return message, history_message
 
     def _roster(self) -> list[tuple[str, str]]:
         """ワークフロー実行時の出演者名簿。直接送信では空"""
@@ -410,6 +452,7 @@ class SessionEngine:
                     state, user_text, phase, bindings, turn_prior
                 )
             else:
+                state.turn_had_error = True
                 yield EngineEvent(
                     "step_error",
                     {
@@ -540,12 +583,7 @@ class SessionEngine:
         )
 
         system_prompt = self._build_system_prompt(talent, talent_id, state)
-        user_message = build_user_message(
-            user_text,
-            action=action,
-            attachment_context=state.attachment_context,
-            prior_responses=turn_prior or None,
-        )
+        user_message, _ = self._step_messages(state, user_text, action, talent_id, turn_prior or None)
 
         try:
             if assistant == "mock":
@@ -558,7 +596,7 @@ class SessionEngine:
                     action=action,
                 )
             elif assistant == "human":
-                briefing = system_prompt
+                briefing = f"{system_prompt}\n\n{user_message}" if state.follow_up_ready else system_prompt
                 response = yield EngineEvent(
                     "await_text",
                     {
@@ -587,6 +625,7 @@ class SessionEngine:
                     web_search=state.web_search_enabled and bool(mapping.get("web_search")),
                 )
         except Exception as exc:
+            state.turn_had_error = True
             error = f"{type(exc).__name__}: {exc}"
             state.logger.log_step_error(talent_id, error)
             yield EngineEvent(
@@ -778,6 +817,7 @@ class SessionEngine:
 
         # 並列フェーズで 1 人が失敗しても、ターン全体を落とさず他の応答を残す
         for talent_id, error in failures:
+            state.turn_had_error = True
             state.logger.log_step_error(talent_id, error)
             yield EngineEvent("step_error", {"talent_id": talent_id, "error": error, "retry": False})
 
@@ -847,12 +887,7 @@ class SessionEngine:
         mapping = self.ctx.model_mapping.get(talent_id, {})
         assistant = mapping.get("assistant", "")
         system_prompt = self._build_system_prompt(talent, talent_id, state)
-        user_message = build_user_message(
-            user_text,
-            action=action,
-            attachment_context=state.attachment_context,
-            prior_responses=prior_responses,
-        )
+        user_message, history_message = self._step_messages(state, user_text, action, talent_id, prior_responses)
         history = state.histories.for_talent(talent_id)
 
         if assistant == "mock":
@@ -863,6 +898,7 @@ class SessionEngine:
                 history=history,
                 user_message=user_message,
                 action=action,
+                history_user_message=history_message,
             )
         else:
             model = mapping.get("model", "")
@@ -878,6 +914,7 @@ class SessionEngine:
                 stream=False,
                 costs=state.logger.costs,
                 web_search=state.web_search_enabled and bool(mapping.get("web_search")),
+                history_user_message=history_message,
             )
 
         metrics = StepMetrics(
@@ -933,12 +970,7 @@ class SessionEngine:
         )
 
         system_prompt = self._build_system_prompt(talent, talent_id, state)
-        user_message = build_user_message(
-            user_text,
-            action=action,
-            attachment_context=state.attachment_context,
-            prior_responses=prior_responses,
-        )
+        user_message, history_message = self._step_messages(state, user_text, action, talent_id, prior_responses)
         history = state.histories.for_talent(talent_id)
         chunk_buffer: list[str] = []
 
@@ -957,12 +989,13 @@ class SessionEngine:
                     user_message=user_message,
                     on_chunk=on_chunk if stream else None,
                     action=action,
+                    history_user_message=history_message,
                 )
                 if stream:
                     for chunk in chunk_buffer:
                         yield EngineEvent("chunk", {"talent_id": talent_id, "text": chunk})
             elif assistant == "human":
-                briefing = system_prompt
+                briefing = f"{system_prompt}\n\n{user_message}" if state.follow_up_ready else system_prompt
                 response = yield EngineEvent(
                     "await_text",
                     {
@@ -984,7 +1017,7 @@ class SessionEngine:
                         },
                     )
                 text = str(response).strip()
-                history.add_message(HumanMessage(content=user_message))
+                history.add_message(HumanMessage(content=history_message))
                 history.add_message(AIMessage(content=text))
                 result = InvokeResultShim(text, stream=False)
             else:
@@ -1002,12 +1035,14 @@ class SessionEngine:
                     costs=state.logger.costs,
                     on_chunk=on_chunk if stream else None,
                     web_search=state.web_search_enabled and bool(mapping.get("web_search")),
+                    history_user_message=history_message,
                 )
                 yield from _invoke_notices(result)
                 if stream:
                     for chunk in chunk_buffer:
                         yield EngineEvent("chunk", {"talent_id": talent_id, "text": chunk})
         except Exception as exc:
+            state.turn_had_error = True
             error = f"{type(exc).__name__}: {exc}"
             state.logger.log_step_error(talent_id, error)
             yield EngineEvent(

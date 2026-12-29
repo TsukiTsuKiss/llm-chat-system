@@ -73,3 +73,47 @@ def test_real_model_mapping_example_matches_catalog(org: str) -> None:
         assert isinstance(entry["web_search"], bool)
         if entry["web_search"]:
             assert web_search_tool_for(entry["assistant"], assistant) is not None
+
+
+def test_news_follow_up_uses_digest_for_initial_broadcast() -> None:
+    digest = _load(REPO_ROOT / "workflows/broadcast_news_digest.json")
+    follow_up = _load(REPO_ROOT / "workflows/broadcast_news_follow_up.json")
+    Draft202012Validator(_load(REPO_ROOT / "schemas/workflow.schema.json")).validate(follow_up)
+    assert follow_up["slots"] == digest["slots"]
+    assert follow_up["phases"] == digest["phases"]
+    assert _load(REPO_ROOT / "organizations/broadcast_studio/config.json")["workflow_bindings"]["broadcast_news_follow_up"] == (
+        _load(REPO_ROOT / "organizations/broadcast_studio/config.json")["workflow_bindings"]["broadcast_news_digest"]
+    )
+
+
+def test_news_follow_up_runs_broadcast_once(studio_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+
+    from studio.assistants import MockAssistant, invoke_mock_step
+    from studio.engine import SessionEngine
+    from studio.loader import load_session_context
+
+    org = studio_root / "organizations/broadcast_studio"
+    org.mkdir()
+    shutil.copy2(REPO_ROOT / "organizations/broadcast_studio/config.json", org / "config.json")
+    config = _load(org / "config.json")
+    (org / "model_mapping.json").write_text(
+        json.dumps({tid: {"assistant": "mock"} for tid in config["talent_ids"]}),
+        encoding="utf-8",
+    )
+    (studio_root / "workflows").mkdir()
+    shutil.copy2(REPO_ROOT / "workflows/broadcast_news_follow_up.json", studio_root / "workflows")
+    calls = []
+
+    def capture(*args, **kwargs):
+        calls.append(kwargs["user_message"])
+        return invoke_mock_step(*args, **kwargs)
+
+    monkeypatch.setattr("studio.engine.invoke_mock_step", capture)
+    MockAssistant.reset()
+    engine = SessionEngine(load_session_context("broadcast_studio", studio_root, workflow_id="broadcast_news_follow_up"))
+    first = list(engine.run_turn("ニュース", stream=False))
+    second = list(engine.run_turn("3件目を詳しく", stream=False))
+    assert len([e for e in first if e.type == "step_done"]) == 10
+    assert [e.payload["talent_id"] for e in second if e.type == "step_done"] == ["gou"]
+    assert "MOCK:souta:step8" in calls[-1]

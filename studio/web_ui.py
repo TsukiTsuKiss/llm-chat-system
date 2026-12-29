@@ -750,6 +750,8 @@ class WebSession:
             user_context_text=uc_resolution.text,
             user_context_rag_enabled=rag_enabled,
             parent_session_id=resumed.parent_session_id,
+            follow_up_ready=resumed.follow_up_ready,
+            follow_up_context=list(resumed.follow_up_context),
             session_wall_start=time.perf_counter(),
         )
 

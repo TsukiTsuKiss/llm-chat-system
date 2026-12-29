@@ -34,6 +34,8 @@ class ResumedSession:
     histories: RoleHistories
     replay_messages: list[dict[str, str]]
     ui_settings: dict[str, bool] = field(default_factory=dict)
+    follow_up_ready: bool = False
+    follow_up_context: list[tuple[str, str]] = field(default_factory=list)
 
 
 def load_effective_records(root: Path, session_id: str) -> list[dict[str, Any]]:
@@ -218,6 +220,12 @@ def load_resumed_session(root: Path, session_id: str) -> ResumedSession:
         raise StudioValidationError(report.errors)
 
     snapshot = last_state_snapshot(records) or {}
+    follow_up_context = snapshot.get("follow_up_context", [])
+    if not isinstance(follow_up_context, list) or not all(
+        isinstance(item, list) and len(item) == 2 and all(isinstance(value, str) for value in item)
+        for item in follow_up_context
+    ):
+        raise ValueError("セッションの follow_up_context が不正です")
     step_number = int(snapshot.get("step_number") or 0)
     for record in records:
         if record.get("type") == "step":
@@ -255,4 +263,6 @@ def load_resumed_session(root: Path, session_id: str) -> ResumedSession:
         histories=histories,
         replay_messages=replay_messages,
         ui_settings=saved_settings,
+        follow_up_ready=snapshot.get("follow_up_ready") is True,
+        follow_up_context=[(speaker, text) for speaker, text in follow_up_context],
     )

@@ -333,6 +333,7 @@ def invoke_llm_step(
     max_retries: int = 3,
     retry_delay: float = 2.0,
     client_kwargs: dict[str, Any] | None = None,
+    history_user_message: str | None = None,
 ) -> InvokeResult:
     input_bundle = f"{system_prompt}\n{user_message}"
     attempt = 0
@@ -371,7 +372,7 @@ def invoke_llm_step(
                 elapsed = time.perf_counter() - start
                 tokens_in, tokens_out, source = estimate_tokens(input_bundle), estimate_tokens(output_text), "estimate"
                 cost = compute_cost(model, tokens_in, tokens_out, costs)
-                history.add_message(HumanMessage(content=user_message))
+                history.add_message(HumanMessage(content=history_user_message if history_user_message is not None else user_message))
                 history.add_message(AIMessage(content=output_text))
                 return InvokeResult(
                     text=output_text,
@@ -392,7 +393,7 @@ def invoke_llm_step(
                 raise EmptyResponseError(f"{model} が空の応答を返しました")
             tokens_in, tokens_out, source = extract_usage(response, input_bundle, output_text)
             cost = compute_cost(model, tokens_in, tokens_out, costs)
-            history.add_message(HumanMessage(content=user_message))
+            history.add_message(HumanMessage(content=history_user_message if history_user_message is not None else user_message))
             history.add_message(AIMessage(content=output_text))
             return InvokeResult(
                 text=output_text,
@@ -447,11 +448,12 @@ def invoke_mock_step(
     user_message: str,
     on_chunk: Callable[[str], None] | None = None,
     action: str = "",
+    history_user_message: str | None = None,
 ) -> InvokeResult:
     for attempt in range(2):
         try:
             result = MockAssistant.invoke(talent_id, step_number, stream=stream, on_chunk=on_chunk, action=action)
-            history.add_message(HumanMessage(content=user_message))
+            history.add_message(HumanMessage(content=history_user_message if history_user_message is not None else user_message))
             history.add_message(AIMessage(content=result.text))
             return result
         except MockTemperatureError:

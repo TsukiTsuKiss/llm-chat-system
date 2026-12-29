@@ -314,8 +314,9 @@ def load_workflow(workflow_id: str, root: Path, report: ValidationReport) -> dic
     data = load_json_file(path, report)
     if data is None:
         return None
+    errors_before_schema = len(report.errors)
     validate_schema_document(data, "workflow", f"workflows/{workflow_id}.json", report)
-    if data is not None:
+    if len(report.errors) == errors_before_schema:
         validate_workflow_structure(workflow_id, data, report)
     return data
 

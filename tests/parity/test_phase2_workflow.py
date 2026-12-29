@@ -246,6 +246,186 @@ def test_parallel_failure_keeps_other_responses(
     assert any(row["type"] == "step_error" and row["talent_id"] == "beta" for row in lines)
 
 
+def _follow_up_engine(root: Path) -> SessionEngine:
+    ctx = load_session_context("trio", root, workflow_id="discussion")
+    ctx.workflow["phases"] = [
+        {"type": "serial", "steps": [
+            {"slot": "reporter", "action": "取材"},
+            {"slot": "commentator", "action": "放送"},
+        ]}
+    ]
+    ctx.workflow["follow_up_phases"] = [
+        {"type": "serial", "steps": [{"slot": "commentator", "action": "質問に答える"}]}
+    ]
+    ctx.slot_bindings = {"reporter": ["alpha"], "commentator": ["beta"]}
+    ctx.model_mapping["beta"]["web_search"] = True
+    return SessionEngine(ctx)
+
+
+def test_follow_up_context_history_and_branch(trio_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from studio.session_resume import load_resumed_session
+    from studio.web_ui import WebSession
+
+    calls = []
+
+    def capture(*args, **kwargs):
+        calls.append(kwargs)
+        return invoke_mock_step(*args, **kwargs)
+
+    monkeypatch.setattr("studio.engine.invoke_mock_step", capture)
+    MockAssistant.reset()
+    engine = _follow_up_engine(trio_root)
+    first = list(engine.run_turn("ニュース", stream=False))
+    second = list(engine.run_turn("3件目は？", stream=False))
+    third = list(engine.run_turn("その理由は？", stream=False, web_search=True))
+    assert [len([e for e in events if e.type == "step_done"]) for events in (first, second, third)] == [2, 1, 1]
+    for call in calls[2:]:
+        assert "MOCK:alpha:step1" in call["user_message"]
+        assert "MOCK:beta:step2" in call["user_message"]
+        assert "MOCK:alpha:step1" not in call["history_user_message"]
+    assert "ウェブ検索を利用できません" in calls[2]["user_message"]
+    assert "ウェブ検索を利用できません" not in calls[3]["user_message"]
+
+    history_before = list(engine.state.histories.for_talent("beta").get_messages())
+    engine.finish()
+    resumed = load_resumed_session(trio_root, engine.state.logger.session_id)
+    assert resumed.follow_up_ready
+    assert resumed.follow_up_context == engine.state.follow_up_context
+    assert resumed.histories.for_talent("beta").get_messages() == history_before
+
+    web = WebSession(root=trio_root)
+    web.resume_branch(resumed, engine.ctx, stream=False, temperature=0.7)
+    branch = list(web.engine.run_turn("別の質問", stream=False))
+    assert [e.payload["talent_id"] for e in branch if e.type == "step_done"] == ["beta"]
+    assert "MOCK:alpha:step1" in calls[-1]["user_message"]
+    web.engine.finish()
+    resumed_again = load_resumed_session(trio_root, web.engine.state.logger.session_id)
+    assert resumed_again.follow_up_context == resumed.follow_up_context
+    assert resumed_again.histories.for_talent("beta").get_messages() == web.engine.state.histories.for_talent("beta").get_messages()
+
+
+def test_follow_up_waits_for_successful_initial_turn(trio_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    failed = False
+
+    def flaky(talent_id, step_number, **kwargs):
+        nonlocal failed
+        if talent_id == "beta" and not failed:
+            failed = True
+            raise RuntimeError("initial failure")
+        return invoke_mock_step(talent_id, step_number, **kwargs)
+
+    monkeypatch.setattr("studio.engine.invoke_mock_step", flaky)
+    engine = _follow_up_engine(trio_root)
+    first = list(engine.run_turn("ニュース", stream=False))
+    assert any(e.type == "step_error" for e in first)
+    assert any(e.type == "notice" and "やり直します" in e.payload["text"] for e in first)
+    assert not engine.state.follow_up_ready
+    second = list(engine.run_turn("再試行", stream=False))
+    assert [e.payload["talent_id"] for e in second if e.type == "step_done"] == ["alpha", "beta"]
+    assert engine.state.follow_up_ready
+    third = list(engine.run_turn("質問", stream=False))
+    assert [e.payload["talent_id"] for e in third if e.type == "step_done"] == ["beta"]
+
+
+def test_interrupted_initial_turn_is_not_resumed_as_follow_up(trio_root: Path) -> None:
+    from studio.session_resume import load_resumed_session
+    from studio.web_ui import WebSession
+
+    engine = _follow_up_engine(trio_root)
+    turn = engine.run_turn("ニュース", stream=False)
+    for event in turn:
+        if event.type == "step_done":
+            break
+    turn.close()
+    engine.finish()
+    resumed = load_resumed_session(trio_root, engine.state.logger.session_id)
+    assert not resumed.follow_up_ready
+    web = WebSession(root=trio_root)
+    web.resume_branch(resumed, engine.ctx, stream=False, temperature=0.7)
+    events = list(web.engine.run_turn("最初から", stream=False))
+    assert [e.payload["talent_id"] for e in events if e.type == "step_done"] == ["alpha", "beta"]
+    assert web.engine.state.follow_up_ready
+
+
+def test_workflow_without_follow_up_still_repeats(trio_root: Path) -> None:
+    ctx = load_session_context("trio", trio_root, workflow_id="discussion")
+    engine = SessionEngine(ctx)
+    first = list(engine.run_turn("first", stream=False))
+    second = list(engine.run_turn("second", stream=False))
+    assert [len([e for e in turn if e.type == "step_done"]) for turn in (first, second)] == [3, 3]
+
+
+def test_follow_up_quota_uses_actual_phases(trio_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from studio.quota import QuotaCheck, expected_hits
+
+    estimates = []
+
+    def checks(root, assistants, workflow, bindings, mapping):
+        estimates.append(expected_hits(workflow, bindings, mapping, "mock"))
+        blocked = len(estimates) in (1, 3)
+        return [QuotaCheck("mock", 0, 10, 0, estimates[-1], 10, blocked, "blocked" if blocked else "")]
+
+    monkeypatch.setattr("studio.engine.checks_for_session", checks)
+    engine = _follow_up_engine(trio_root)
+    assert not any(e.type == "step_done" for e in engine.run_turn("blocked", stream=False))
+    assert not engine.state.follow_up_ready
+    list(engine.run_turn("ニュース", stream=False))
+    context = list(engine.state.follow_up_context)
+    assert not any(e.type == "step_done" for e in engine.run_turn("blocked question", stream=False))
+    assert engine.state.follow_up_ready and engine.state.follow_up_context == context
+    list(engine.run_turn("質問", stream=False))
+    assert estimates == [2, 2, 1, 1]
+
+
+def test_follow_up_respects_search_toggle_and_mapping(trio_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    def fake_llm(**kwargs):
+        calls.append((kwargs["web_search"], kwargs["user_message"]))
+        return invoke_mock_step(
+            "beta", len(calls), stream=kwargs["stream"], history=kwargs["history"],
+            user_message=kwargs["user_message"], history_user_message=kwargs["history_user_message"],
+            on_chunk=kwargs["on_chunk"],
+        )
+
+    monkeypatch.setattr("studio.engine.invoke_llm_step", fake_llm)
+    engine = _follow_up_engine(trio_root)
+    engine.ctx.model_mapping["beta"]["assistant"] = "Example"
+    engine.ctx.assistants["Example"] = {}
+    list(engine.run_turn("ニュース", stream=False))
+    list(engine.run_turn("検索オフ", stream=False))
+    list(engine.run_turn("検索オン", stream=False, web_search=True))
+    engine.ctx.model_mapping["beta"]["web_search"] = False
+    list(engine.run_turn("担当者の検索オフ", stream=False, web_search=True))
+    assert [enabled for enabled, _ in calls] == [False, False, True, False]
+    assert "ウェブ検索を利用できません" in calls[1][1]
+    assert "ウェブ検索を利用できません" not in calls[2][1]
+    assert "ウェブ検索を利用できません" in calls[3][1]
+
+
+def test_follow_up_structure_is_validated(trio_root: Path) -> None:
+    from studio.loader import load_workflow
+    from studio.validation import ValidationReport
+
+    workflow = {
+        "name": "follow-up",
+        "slots": {"worker": {"description": "worker", "count": "1"}},
+        "phases": [{"type": "serial", "steps": [{"slot": "worker"}]}],
+        "follow_up_phases": [{"type": "loop", "phases": [
+            {"type": "serial", "steps": [{"slot": "missing"}]}
+        ]}],
+    }
+    (trio_root / "workflows" / "invalid_follow_up.json").write_text(json.dumps(workflow), encoding="utf-8")
+    report = ValidationReport()
+    load_workflow("invalid_follow_up", trio_root, report)
+    assert {error.code for error in report.errors} >= {"E301", "E303"}
+    workflow["follow_up_phases"] = 42
+    (trio_root / "workflows" / "invalid_follow_up.json").write_text(json.dumps(workflow), encoding="utf-8")
+    report = ValidationReport()
+    load_workflow("invalid_follow_up", trio_root, report)
+    assert not report.ok
+
+
 def test_quiz_binding_missing_reports_e301(trio_root: Path) -> None:
     config_path = trio_root / "organizations" / "trio" / "config.json"
     config = json.loads(config_path.read_text(encoding="utf-8"))

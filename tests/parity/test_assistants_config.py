@@ -95,6 +95,38 @@ def test_build_chain_omits_system_message_when_prompt_is_none():
     assert without[-1].content == "Q"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_follow_up_context_is_sent_but_not_duplicated_in_history(monkeypatch, stream):
+    from langchain_core.messages import AIMessage
+
+    class Chain:
+        def invoke(self, payload):
+            assert payload["input"] == "question + broadcast"
+            return AIMessage(content="answer")
+
+        def stream(self, payload):
+            assert payload["input"] == "question + broadcast"
+            yield AIMessage(content="answer")
+
+    monkeypatch.setattr(assistants, "build_llm", lambda *args, **kwargs: object())
+    monkeypatch.setattr(assistants, "build_chain", lambda *args, **kwargs: Chain())
+    history = ConversationHistory()
+    assistants.invoke_llm_step(
+        assistant_name="example",
+        assistant_cfg={},
+        model="example",
+        system_prompt="system",
+        user_message="question + broadcast",
+        history_user_message="question",
+        history=history,
+        temperature=0.7,
+        stream=stream,
+        on_chunk=(lambda text: None) if stream else None,
+        costs={"default": {"input": 0.0, "output": 0.0}},
+    )
+    assert [message.content for message in history.get_messages()] == ["question", "answer"]
+
+
 def test_api_key_env_in_config_drives_availability(monkeypatch):
     cfg = {**OPENAI_LIKE_CFG, "api_key_env": "FAKE_TEST_KEY"}
     assert assistant_availability.required_api_keys("X", cfg) == ("FAKE_TEST_KEY",)

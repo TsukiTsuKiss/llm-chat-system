@@ -23,6 +23,12 @@
       "sub_anchor": ["souta"],
       "commentator": ["gou"]
     },
+    "broadcast_news_follow_up": {
+      "director": ["midori"],
+      "main_anchor": ["akari"],
+      "sub_anchor": ["souta"],
+      "commentator": ["gou"]
+    },
     "broadcast_topic_show": {
       "director": ["midori"],
       "host": ["akari"],

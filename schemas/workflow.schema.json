@@ -41,6 +41,12 @@
       "type": "array",
       "minItems": 1,
       "items": { "$ref": "#/$defs/phase" }
+    },
+    "follow_up_phases": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Phases for subsequent turns after the initial phases complete.",
+      "items": { "$ref": "#/$defs/phase" }
     }
   },
   "$defs": {
