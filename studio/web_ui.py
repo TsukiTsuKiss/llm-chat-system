@@ -10,6 +10,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
+from queue import Queue
 from typing import Generator, Iterator
 
 import gradio as gr
@@ -318,6 +319,13 @@ class ChatEventRenderer:
             self._active_placeholder = ""
         self.messages[self._active_idx]["content"] = content + text
 
+    def _replace_placeholder(self, text: str) -> None:
+        if self._active_idx is None or not self._active_placeholder:
+            return
+        content = self.messages[self._active_idx]["content"]
+        self.messages[self._active_idx]["content"] = content.removesuffix(self._active_placeholder) + text
+        self._active_placeholder = text
+
     def _set_active_body(
         self,
         display_name: str,
@@ -380,8 +388,12 @@ class ChatEventRenderer:
             self._start_assistant_bubble(
                 payload.get("display_name", payload.get("talent_id", "?")),
                 payload.get("talent_id", "?"),
-                placeholder="考え中…",
+                placeholder="回答を待っています…",
             )
+            return None
+
+        if event.type == "receiving":
+            self._replace_placeholder("回答を受信中…")
             return None
 
         if event.type == "chunk":
@@ -402,6 +414,7 @@ class ChatEventRenderer:
 
         if event.type == "step_error":
             payload = event.payload
+            self._replace_placeholder("回答を取得できませんでした")
             self._add_system_note(f"❌ {payload.get('talent_id')}: {payload.get('error')}")
             self._active_idx = None
             return None
@@ -422,6 +435,7 @@ class ChatEventRenderer:
                     hint = f"{hint}\n\n--- 直前の発言 ---\n{prior}"
                 self._add_system_note(hint)
                 return "await_text"
+            self._replace_placeholder("入力を待っています…")
             briefing = payload.get("briefing") or ""
             name = payload.get("display_name", payload.get("talent_id", "human"))
             hint = f"**{name}** として発言してください。"
@@ -852,7 +866,11 @@ def _status_from_event(event: EngineEvent) -> str:
     if event.type == "session_start":
         return f"セッション {event.payload.get('session_id')}"
     if event.type == "step_start":
-        return f"{event.payload.get('display_name')} が応答中…"
+        return f"{event.payload.get('display_name')} の回答を待っています…"
+    if event.type == "receiving":
+        return f"{event.payload.get('display_name')} の回答を受信中…"
+    if event.type == "phase_start" and event.payload.get("phase_type") == "parallel":
+        return "並列の回答を待っています…"
     if event.type == "chunk":
         return "応答を出力中…"
     if event.type == "step_done":
@@ -908,6 +926,46 @@ def _pending_ui(session: WebSession, kind: str, event: EngineEvent) -> UIUpdate:
     )
 
 
+def _next_event_with_receiving(
+    generator: Iterator[EngineEvent],
+    engine: SessionEngine,
+    step: EngineEvent,
+) -> Iterator[EngineEvent]:
+    events: Queue[EngineEvent | BaseException | None] = Queue()
+    previous_callback = engine.on_stream_chunk
+    signalled = False
+
+    def on_chunk(talent_id: str, text: str) -> None:
+        nonlocal signalled
+        if text and not signalled and talent_id == step.payload.get("talent_id"):
+            signalled = True
+            events.put(EngineEvent("receiving", {"display_name": step.payload.get("display_name")}))
+        if previous_callback is not None:
+            previous_callback(talent_id, text)
+
+    def advance() -> None:
+        engine.on_stream_chunk = on_chunk
+        try:
+            result: EngineEvent | BaseException | None = next(generator, None)
+        except BaseException as exc:
+            result = exc
+        finally:
+            if engine.on_stream_chunk is on_chunk:
+                engine.on_stream_chunk = previous_callback
+        events.put(result)
+
+    threading.Thread(target=advance, daemon=True).start()
+    while True:
+        item = events.get()
+        if isinstance(item, BaseException):
+            raise item
+        if item is None:
+            return
+        yield item
+        if item.type != "receiving":
+            return
+
+
 def process_events(
     session: WebSession,
     generator: Iterator[EngineEvent],
@@ -941,10 +999,28 @@ def process_events(
                 False,
             )
 
-        try:
-            event = next(generator)
-        except StopIteration:
-            break
+        if event.type == "step_start" and session.stream and session.engine is not None:
+            for next_event in _next_event_with_receiving(generator, session.engine, event):
+                if next_event.type != "receiving":
+                    event = next_event
+                    break
+                if session.epoch != epoch:
+                    return
+                session.renderer.apply(next_event)
+                yield (
+                    session.renderer.copy_messages(),
+                    _status_from_event(next_event),
+                    False,
+                    "メッセージを入力…",
+                    False,
+                )
+            else:
+                break
+        else:
+            try:
+                event = next(generator)
+            except StopIteration:
+                break
 
     if session.epoch != epoch:
         return

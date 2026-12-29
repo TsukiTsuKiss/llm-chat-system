@@ -25,7 +25,9 @@
   .line.now { border-left-color: #e5484d; background: #222a3a; color: #e6e9ef; }
   .line.now b { color: #fff; }
   #stage { display: flex; margin: 0 20px; border: 1px solid #2a3140; border-radius: 6px; background: #161b26; }
-  #view { flex: 1; overflow-x: auto; }
+  #view { flex: 1; min-width: 0; overflow-x: auto; }
+  #chart-space { position: relative; }
+  #chart { position: sticky; left: 0; }
   canvas { display: block; }
   #legend { padding: 10px 20px 20px; color: #8d97a8; font-size: 13px; }
   .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin: 0 4px 0 12px; vertical-align: middle; }
@@ -82,7 +84,7 @@
 <div id="warning"></div>
 <div id="stage">
   <canvas id="labels"></canvas>
-  <div id="view"><canvas id="chart"></canvas></div>
+  <div id="view"><div id="chart-space"><canvas id="chart"></canvas></div></div>
 </div>
 <div id="script"></div>
 <div id="legend">
@@ -403,7 +405,7 @@ const audios = {};
 if (!LIVE) for (const p of model.plays) if (!audios[p.file]) audios[p.file] = new Audio(BASE + p.file);
 
 // --- 時計 ---
-const labelsCv = $("labels"), chartCv = $("chart"), view = $("view");
+const labelsCv = $("labels"), chartCv = $("chart"), chartSpace = $("chart-space"), view = $("view");
 let now = 0, playing = false, lastTs = 0;
 let total = model.total;
 let anchor = { t: 0, at: performance.now() };
@@ -423,7 +425,7 @@ function skipSilence(t) {
 
 function pxPerSec() {
   const v = $("scale").value;
-  return v === "fit" ? Math.max(1, (view.clientWidth - 20) / model.map(total)) : parseFloat(v);
+  return v === "fit" ? Math.max(1, view.clientWidth - 20) / Math.max(1, model.map(total)) : parseFloat(v);
 }
 
 function resetAudio() {
@@ -542,15 +544,21 @@ function updateScript() {
 }
 
 function tickStep(scale) {
-  for (const s of [1, 2, 5, 10, 15, 30, 60, 120, 300]) if (s * scale >= 60) return s;
-  return 600;
+  for (const s of [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 14400, 28800, 43200, 86400]) {
+    if (s * scale >= 60) return s;
+  }
+  return Math.ceil(60 / scale / 86400) * 86400;
 }
 
 function render() {
   const { lanes, height, gaps } = model;
-  const X = (t) => model.map(t) * pxPerSec();
   const scale = pxPerSec();
-  const w = Math.max(view.clientWidth, Math.ceil(model.map(total) * scale) + 20);
+  const w = view.clientWidth;
+  const fullWidth = $("scale").value === "fit" ? w : Math.max(w, Math.ceil(model.map(total) * scale) + 20);
+  // スクロール範囲とキャンバスの大きさを分け、表示中の領域だけを描画する。
+  chartSpace.style.width = `${fullWidth}px`;
+  const scrollLeft = view.scrollLeft;
+  const X = (t) => model.map(t) * scale - scrollLeft;
   const c = setup(chartCv, w, height);
   const l = setup(labelsCv, LABEL_W, height);
 
@@ -646,7 +654,7 @@ function render() {
 
   const following = LIVE ? !model.ready : playing;
   if (following && $("scale").value !== "fit") {
-    if (cx > view.scrollLeft + view.clientWidth - 40) view.scrollLeft = cx - view.clientWidth + 120;
+    if (cx > view.clientWidth - 40) view.scrollLeft = scrollLeft + cx - view.clientWidth + 120;
   }
 
   $("toreplay").style.display = LIVE && model.ready && !DATA.regeneration ? "inline-block" : "none";
@@ -699,7 +707,7 @@ function frame(ts) {
   }
   lastTs = ts;
   // 画面が変わらない間は描かず、動いている間も ライブ 10fps / 再生 30fps までにする
-  const sig = `${now}|${total}|${$("scale").value}|${view.clientWidth}|${window.devicePixelRatio}`;
+  const sig = `${now}|${total}|${$("scale").value}|${view.clientWidth}|${view.scrollLeft}|${window.devicePixelRatio}`;
   if ((model !== drawnModel || sig !== drawnSig) && ts - drawnAt >= (LIVE ? 100 : 33)) {
     drawnModel = model;
     drawnSig = sig;

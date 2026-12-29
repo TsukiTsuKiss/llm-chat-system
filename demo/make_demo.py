@@ -405,7 +405,7 @@ def scene_chat(d: Demo, args) -> None:
             voice_start = wait_for_first_reading(d, sent_from)
             if voice_start is not None:
                 d.marks["voice_start"] = voice_start
-    d.caption("各人材が順番に回答します（ストリーミング表示・所要時間・トークン・コスト付き）", 4.0)
+    d.caption("回答待ちと受信中の状態を表示し、完了後に所要時間・トークン・コストを表示します", 4.0)
     wait_chat_idle(d, sent_from)
     if not args.no_voice:
         d.caption("ストリーミング ON では回答中に音声を先行合成し、回答後に再生します", 3.0)
@@ -501,6 +501,7 @@ def scene_session(d: Demo, args) -> None:
         d.caption("タイミング再生: 質問・回答と音声合成・再生の流れを、あとから見直せます", 2.5)
         open_timing_replay(d)
         page.locator("#studio-session-timing iframe").scroll_into_view_if_needed()
+        d.caption("幅「全体」は時間軸を画面に収め、バーは再生位置まで表示します", 2.5)
         d.wait(5.0)
         message.scroll_into_view_if_needed()
         d.caption("音声を作り直して再生: 既存音声を上書きし、時刻の記録がなくても生成できます", 2.5)

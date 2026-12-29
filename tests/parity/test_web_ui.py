@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -261,6 +262,99 @@ def test_process_events_throttles_chunk_updates(studio_root: Path) -> None:
     assert len(updates) < 20
     assert updates[-1][1] == IDLE_STATUS
     assert any("x" * 300 in m["content"] for m in updates[-1][0])
+
+
+def test_process_events_shows_receiving_before_response_completes(studio_root: Path) -> None:
+    from studio.web_ui import process_events
+
+    engine = SessionEngine(load_session_context("solo", studio_root))
+    forwarded: list[str] = []
+    engine.on_stream_chunk = lambda _talent, text: forwarded.append(text)
+    original_callback = engine.on_stream_chunk
+    release = threading.Event()
+
+    def events():
+        yield EngineEvent("step_start", {"talent_id": "a", "display_name": "A"})
+        assert engine.on_stream_chunk is not None
+        engine.on_stream_chunk("a", "partial")
+        assert release.wait(5)
+        yield EngineEvent("step_done", {"talent_id": "a", "display_name": "A", "text": "finished"})
+
+    session = WebSession(root=studio_root, engine=engine, stream=True)
+    updates = process_events(session, events())
+    try:
+        waiting = next(updates)
+        assert "回答を待っています" in waiting[0][-1]["content"]
+        assert "回答を待っています" in waiting[1]
+        receiving = next(updates)
+        assert "回答を受信中" in receiving[0][-1]["content"]
+        assert "回答を受信中" in receiving[1]
+        assert "partial" not in receiving[0][-1]["content"]
+        release.set()
+        remaining = list(updates)
+    finally:
+        release.set()
+        updates.close()
+    assert forwarded == ["partial"]
+    assert engine.on_stream_chunk is original_callback
+    assert "finished" in remaining[-1][0][-1]["content"]
+    assert remaining[-1][1] == IDLE_STATUS
+
+
+def test_process_events_does_not_claim_receiving_without_stream(studio_root: Path) -> None:
+    from studio.web_ui import process_events
+
+    engine = SessionEngine(load_session_context("solo", studio_root))
+    session = WebSession(root=studio_root, engine=engine, stream=False)
+    events = iter([
+        EngineEvent("phase_start", {"phase_type": "parallel"}),
+        EngineEvent("step_start", {"talent_id": "a", "display_name": "A"}),
+        EngineEvent("step_done", {"talent_id": "a", "display_name": "A", "text": "finished"}),
+    ])
+    updates = list(process_events(session, events))
+    assert "並列の回答を待っています" in updates[0][1]
+    assert "回答を待っています" in updates[1][1]
+    assert all("受信中" not in update[1] for update in updates)
+
+
+def test_streaming_mock_reports_receiving_before_step_finishes(
+    studio_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import studio.engine as engine_module
+
+    original_invoke = engine_module.invoke_mock_step
+    release = threading.Event()
+
+    def delayed_invoke(*args, **kwargs):
+        result = original_invoke(*args, **kwargs)
+        assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(engine_module, "invoke_mock_step", delayed_invoke)
+    MockAssistant.reset()
+    session = WebSession(root=studio_root)
+    updates = handle_chat_submit(
+        session, "hello", org_id="solo", workflow_value="", stream=True, temperature=0.7,
+    )
+    try:
+        receiving = next(update for update in updates if "回答を受信中" in update[1])
+        assert "回答を受信中" in receiving[0][-1]["content"]
+        release.set()
+        remaining = list(updates)
+    finally:
+        release.set()
+        updates.close()
+    assert remaining[-1][1] == IDLE_STATUS
+    assert "回答を受信中" not in remaining[-1][0][-1]["content"]
+
+
+def test_renderer_replaces_waiting_status_after_error() -> None:
+    renderer = ChatEventRenderer()
+    renderer.apply(EngineEvent("step_start", {"talent_id": "a", "display_name": "A"}))
+    renderer.apply(EngineEvent("receiving", {"display_name": "A"}))
+    renderer.apply(EngineEvent("step_error", {"talent_id": "a", "error": "failed"}))
+    assert any("回答を取得できませんでした" in message["content"] for message in renderer.messages)
+    assert all("回答を受信中" not in message["content"] for message in renderer.messages)
 
 
 def test_renderer_streaming_chunks() -> None:

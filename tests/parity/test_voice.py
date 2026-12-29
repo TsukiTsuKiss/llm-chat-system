@@ -1879,6 +1879,92 @@ def test_timeline_divides_playback_bars_without_changing_playback():
             browser.close()
 
 
+def test_long_timeline_fits_and_scrolls_without_large_canvas():
+    import shutil
+
+    from playwright.sync_api import sync_playwright
+    from studio.voice_timeline import _render_page
+
+    events = [
+        {"kind": "synth", "t": 10, "end": 20, "engine": "http://engine:50021", "file": "01_a.wav"},
+        {"kind": "synth", "t": 5300, "end": 5310, "engine": "http://engine:50021", "file": "02_a.wav"},
+        {"kind": "end", "t": 5400},
+    ]
+    with sync_playwright() as playwright:
+        bundled = Path(playwright.chromium.executable_path)
+        executable = str(bundled) if bundled.is_file() else shutil.which("chromium")
+        if not executable:
+            pytest.skip("Playwright Chromium がインストールされていません")
+        browser = playwright.chromium.launch(headless=True, executable_path=executable)
+        try:
+            page = browser.new_page(viewport={"width": 800, "height": 600}, device_scale_factor=2)
+            page.set_content(_render_page({"events": events, "names": {}}))
+            initial = page.evaluate("""() => {
+                now = total;
+                $("scale").value = "20";
+                render();
+                return {canvas: chartCv.width, view: view.clientWidth, full: view.scrollWidth};
+            }""")
+            assert initial["full"] > 100_000
+            assert initial["canvas"] <= initial["view"] * 2 + 1
+
+            page.evaluate("view.scrollLeft = 5305 * 20 - 150")
+            page.wait_for_function("drawnSig.includes(`|${view.scrollLeft}|`) && view.scrollLeft > 100000")
+            visible = page.evaluate("""() => {
+                const lane = model.lanes.find(l => l.label === "engine");
+                const x = Math.round((5305 * 20 - view.scrollLeft) * devicePixelRatio);
+                const y = Math.round((lane.y + 8) * devicePixelRatio);
+                const pixel = Array.from(chartCv.getContext("2d").getImageData(x, y, 1, 1).data);
+                return {pixel, chartLeft: chartCv.getBoundingClientRect().left,
+                        viewLeft: view.getBoundingClientRect().left};
+            }""")
+            assert visible["pixel"][0] > visible["pixel"][2]
+            assert abs(visible["chartLeft"] - visible["viewLeft"]) < 1
+
+            following = page.evaluate("""() => {
+                view.scrollLeft = 0;
+                now = 5305;
+                playing = true;
+                render();
+                playing = false;
+                return view.scrollLeft;
+            }""")
+            assert following > 100_000
+
+            fit = page.evaluate("""() => {
+                $("scale").value = "fit";
+                now = total;
+                render();
+                const lane = model.lanes.find(l => l.label === "engine");
+                const x = Math.round((model.map(5300) * pxPerSec() + 1) * devicePixelRatio);
+                const y = Math.round((lane.y + 8) * devicePixelRatio);
+                return {scale: pxPerSec(), full: view.scrollWidth, view: view.clientWidth,
+                        canvas: chartCv.width,
+                        pixel: Array.from(chartCv.getContext("2d").getImageData(x, y, 1, 1).data)};
+            }""")
+            assert fit["scale"] < 1
+            assert fit["full"] == fit["view"]
+            assert fit["canvas"] <= fit["view"] * 2 + 1
+            assert fit["pixel"][0] > fit["pixel"][2]
+
+            for regeneration in (False, True):
+                live = browser.new_page(viewport={"width": 800, "height": 600}, device_scale_factor=2)
+                live.set_content(_render_page({
+                    "live": True, "regeneration": regeneration, "events": events[:-1], "names": {},
+                }))
+                metrics = live.evaluate("""() => {
+                    now = 5400;
+                    total = 5410;
+                    render();
+                    return {canvas: chartCv.width, view: view.clientWidth, scroll: view.scrollLeft};
+                }""")
+                assert metrics["canvas"] <= metrics["view"] * 2 + 1
+                assert metrics["scroll"] > 100_000
+                live.close()
+        finally:
+            browser.close()
+
+
 def test_live_timeline_omits_unused_engine_lanes():
     from playwright.sync_api import sync_playwright
     from studio.voice_timeline import _render_page
